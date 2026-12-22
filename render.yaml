@@ -1,4 +1,5 @@
-# Render Blueprint for Open Counter: the same setup as the live demo (https://open-counter.onrender.com):
+# Render Blueprint for Open Counter. The live demo (https://open-counter.onrender.com) runs on the free plan without a
+# disk and starts from the sample data after every restart; this file is the setup that keeps its data:
 # one Docker web service on Render's Starter plan in Oregon, built from main on every commit, with a 1 GB persistent
 # disk at /var/data so orders, chats, lessons and the day's AI spend survive deploys and restarts.
 # Keys are never in this file: Render asks for each `sync: false` value when the Blueprint is created.

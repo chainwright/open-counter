@@ -169,7 +169,7 @@ flowchart LR
   PP -->|Invoicing v2: deposit + balance| C
   PP -->|Webhooks, signature-verified| W[Webhook handler]
   W --> C
-  C --> D[(Orders · chats · customers · lessons<br/>JSON on a Render persistent disk)]
+  C --> D[(Orders · chats · customers · lessons<br/>JSON in the data folder)]
   D --> BO[Lena's back office]
   BO -->|lessons| SA
   AS[Lena's assistant<br/>reviews chats, answers from facts] --> BO
@@ -314,7 +314,9 @@ off the shop's chat. A question about the shop costs about $0.005, a new panel a
 
 ## Deploy your own
 The **Deploy to Render** button at the top reads [`render.yaml`](render.yaml): the Docker web service (Starter plan,
-Oregon, built from `main` on every commit) with a 1 GB persistent disk at `/var/data`, the same setup as the live demo.
+Oregon, built from `main` on every commit) with a 1 GB persistent disk at `/var/data`.
+The live demo runs on Render's free plan without a disk: it sleeps when nobody visits (the first load can take up to a
+minute), and each restart lays the sample shop and its history down again.
 Render asks for the keys (PayPal sandbox app, Nebius, AG Studio licence, webhook id); none are in the file. Set
 `OPENCOUNTER_PUBLIC_URL` to the service's own `https://….onrender.com` address and point a PayPal sandbox webhook at
 `/paypal/webhook`.
