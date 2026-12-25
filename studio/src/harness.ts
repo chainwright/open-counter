@@ -35,7 +35,7 @@ export const studioAi = (promptStarters: { label: string; prompt: string }[]): A
       const d = await get(`/api/maker/agent_misses?days=${args?.days ?? 7}`);
       return ctx.success({
         lessons: d.taught.map((t: any) => ({ lesson: t.note, asked: t.asked, followed: t.followed, missed: t.missed })),
-        stuck_without_lesson: d.open.map((o: any) => ({ asked: o.asked, agent_said: o.said })),
+        stuck_without_lesson: d.open.map((o: any) => ({ asked: o.asked, agent_said: o.said, chats_that_asked: (o.also || 0) + 1 })),
         paid_orders_usd_from_touched_chats: d.orders_usd,
       });
     },
