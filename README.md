@@ -186,10 +186,11 @@ flowchart LR
 | Invoicing v2: create, send, partial payment | made-to-order: 50% deposit now, balance before shipping | `paypal.create_deposit_invoice` |
 | Invoicing v2: get invoice, send reminder, **through PayPal's Agent Toolkit** | the invoice status read (deposit in → Lena builds; fully paid → ships) and Lena's "Cars ready: request the balance" button | `paypal.get_invoice`, `paypal.remind_invoice` |
 | Orders v2: shipment tracking | Lena adds a USPS number, PayPal tells the buyer | `paypal.add_tracking` |
-| Payments v2: refund | automatic full refund if the last one sold during approval | `paypal.refund` |
+| Payments v2: refund | automatic full refund if the last one sold during approval; a refund PayPal doesn't do becomes `refund_due`, so the maker owes it on her screen | `paypal.refund` |
 | Catalog Products v1 | Lena's five listings and the sample counters, registered on start under fixed ids (`OC-SG-014`…, looked up, never duplicated) and shown on every card; products of makers who open a counter at `/open` (registered when the counter opens, under the id PayPal assigns) | `catalog.sync`, `onboard.publish` |
-| Webhooks + signature verification | `CHECKOUT.ORDER.APPROVED` (captured even if the buyer never returns), capture completed/denied/reversed/refunded, invoice paid/updated | `web.webhook` |
+| Webhooks + signature verification | `CHECKOUT.ORDER.APPROVED` (captured even if the buyer never returns), capture completed/denied/reversed/refunded (in full or in part), invoice paid/refunded/updated; late, repeated and out-of-order messages are held against what the order already is | `web.webhook` |
 | `PayPal-Request-Id` | a retried create, capture, invoice or refund never doubles money | `paypal._call` |
+| Orders v2: show order | when a capture gets no answer, PayPal's own record decides; until it can be read, the buyer is told "please don't pay again", never "nothing was charged" | `web._settle` |
 
 **PayPal Agent Toolkit, and where it isn't used.** Two calls go through PayPal's official Python
 [Agent Toolkit](https://pypi.org/project/paypal-agent-toolkit/) (`paypal-agent-toolkit==1.11.0`): its `get_invoice`
@@ -225,6 +226,10 @@ declared LangChain/CrewAI/OpenAI Agents extras would add about 500 packages we n
   never inventing a price or a date. Two things keep it honest: every guard has an offline test with the model faked
   (`tests/`), and `evals/run_evals.py` replays 33 real conversations with checks in code, including a global ban on
   non-answers. Moving the guards into their own module is on the list.
+- **How the money is checked.** `tests/money_walk.py` puts a pretend PayPal under the HTTP client and lets shoppers, agents
+  and Lena press things at random while the network drops answers and PayPal's messages come late, twice and out of order.
+  At every step nobody may see a crash or read "nothing was charged" when it was; at the end every order's money, status,
+  shelf and count must equal PayPal's own books. `python -m tests.money_walk 1 200` runs 200 such days.
 - **Lena's assistant** (`opencounter/assistant.py`): the same model without tools: it reviews chats against the shop's
   facts and proposes lessons (streamed into the studio's cell), and answers questions from a facts object computed in
   code.

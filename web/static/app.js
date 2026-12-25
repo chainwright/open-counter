@@ -151,12 +151,18 @@
         createOrder: () => token,
         onApprove: () => fetch("/api/paypal/approved", { method: "POST", headers: { "content-type": "application/json" },
           body: JSON.stringify({ order_id: c.order_id, paypal_order_id: token }) }).then((r) => r.json()).then((j) => {
-            if (j.error) { box.innerHTML = `<p class="fine">${esc(j.error)}</p>`; return; }
+            // the buyer has said yes: "nothing is charged until you approve" is over, and the card keeps what happened after a reload
+            const now = card.querySelector(":scope > p.fine:last-child"), k = items.findIndex((it) => it.html.includes(c.approve_url));
+            const keep = () => { if (k >= 0) items[k].html = card.innerHTML; persist(); };
+            if (now) now.textContent = `${c.delivery}.`;
+            if (!j.paid) {   // the car went to someone else first, or PayPal is checking, or silent, or said no: never "Paid"
+              if (now && j.status !== "pending" && j.status !== "awaiting_approval") now.remove();
+              box.innerHTML = `<p class="ppsay">${esc(j.error || j.say)}</p>${j.again ? "" : `<a class="thx" href="${esc(j.thanks)}" target="_blank" rel="noopener">See this order →</a>`}`;
+              if (j.again) { link.hidden = false; return; }   // PayPal said no: its button is there for another go
+              link.remove(); keep(); return;
+            }
             box.innerHTML = `<p class="paidok">✓ Paid in PayPal · ${esc(c.order_id)}</p><a class="thx" href="${esc(j.thanks || "/thanks/" + c.order_id)}" target="_blank" rel="noopener">Your receipt and delivery dates →</a><a class="thx next" href="/maker#orders" target="_blank" rel="noopener">Step 2 · see it land on Lena's side →</a>`;
-            const k = items.findIndex((it) => it.html.includes(c.approve_url));
-            link.remove();
-            if (k >= 0) items[k].html = card.innerHTML;   // a reload shows it paid, not a stale button
-            persist();
+            link.remove(); keep();   // a reload shows it paid, not a stale button
           }),
         onError: () => { box.remove(); link.hidden = false; },
       }).render(box).then(() => { link.hidden = true; });

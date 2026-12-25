@@ -292,6 +292,7 @@ section:not(.hero){padding:120px 6vw;border-top:1px solid var(--hair)}
 a:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid var(--cyan,#38F2E5);outline-offset:2px}
 .cocard .ppsdk{margin:4px 10px 6px;min-height:40px}
 .cocard .paidok{margin:6px 14px 2px;font-weight:700;color:#1F6B47}
+.cocard .ppsay{margin:8px 14px 6px;font-size:15px;line-height:1.4;font-weight:600;color:#14171A}
 .cocard a.thx{display:block;margin:0 14px 8px;font-size:13px;color:#003087}
 .cocard a.pp[hidden]{display:none}
 .cocard a.thx.next{font-weight:600;color:#1F6B47}

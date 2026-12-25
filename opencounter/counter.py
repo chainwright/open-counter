@@ -132,7 +132,11 @@ def start_commission_checkout(cars: list[dict], us_state: str, name: str, phone:
             shop.update_order(o["id"], invoice_id=inv["id"], approve_url=inv["payer_url"], deposit_usd=deposit,
                               paid_usd=0.0, payment="invoice")
             link = inv["payer_url"]
-        except paypal.PayPalError:
+        except paypal.PayPalError as e:
+            if getattr(e, "invoice_id", None):   # it may be in the buyer's mail already: never a second way to pay
+                shop.update_order(o["id"], status="error", error=str(e), invoice_id=e.invoice_id, deposit_usd=None, payment="invoice")
+                return {"ok": False, "reason": "PayPal didn't answer while sending the invoice. If it reaches the buyer's email, it is "
+                                               "good to pay; if it doesn't in a few minutes, start again."}
             deposit = None   # fall back to a one-time PayPal checkout for the full amount
     if deposit is not None:
         return {"ok": True, "order_id": o["id"], "approve_url": link, "you_asked_for": what_the_shopper_asked,
@@ -150,8 +154,8 @@ def start_commission_checkout(cars: list[dict], us_state: str, name: str, phone:
                                  customer=o.get("customer"), quoted_total_usd=o["total_usd"],
                                  return_url=f"{PUBLIC_URL}/paypal/return?oc={o['id']}",
                                  cancel_url=f"{PUBLIC_URL}/paypal/cancel?oc={o['id']}")
-    except paypal.PayPalError:
-        shop.update_order(o["id"], status="error")
+    except paypal.PayPalError as e:
+        shop.update_order(o["id"], status="error", error=str(e))
         return {"ok": False, "reason": "PayPal could not create the order; nothing was charged."}
     link = paypal.approve_link(pp)
     shop.update_order(o["id"], paypal_order_id=pp["id"], approve_url=link)
@@ -240,6 +244,11 @@ def order_status(order_id: str) -> dict:
     # for, so an agent doesn't repeat the state it asked about (final judges 09.11: "Arrives in Denver" for a CA order)
     out["ships_to_state"] = st
     out["estimate"] = {**(o.get("estimate") or {}), "for_state": st}
+    if o.get("unsure"):
+        out["note"] = ("The buyer approved, but PayPal hasn't confirmed the payment yet. Tell them not to pay again; check this order "
+                       "in a few minutes.")
+    if o.get("refunded_usd"):
+        out["refunded_usd"] = o["refunded_usd"]
     asked = o.get("agent_state")
     if asked and st and asked != st:
         out["note"] = (f"PayPal ships to the address on the buyer's PayPal account, in {st}, not {asked} as the agent "

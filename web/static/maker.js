@@ -72,7 +72,7 @@ window.OC = (() => {
         <span class="badge ${esc(o.status)}">${st}</span>${o.sample ? ` <span class="badge smpb">SAMPLE</span>` : ""}
         <h3>${esc(o.title)}</h3>
         <div class="m">$${o.total_usd.toFixed(2)} · ${esc(where)} · via ${o.channel === "web" ? "shop page (human)" : o.channel === "mcp" ? "AI agent (MCP)" : o.channel === "demo-shopper" || o.channel === "web-agent" ? "AI agent" : esc(o.channel)}</div>
-        <div class="asked">"${esc((o.asked_for || "").slice(0, 140))}"</div>${acts}</div></div>`;
+        ${o.refunded_usd && o.counts ? `<div class="m">$${o.refunded_usd.toFixed(2)} went back to the buyer in PayPal</div>` : ""}<div class="asked">"${esc((o.asked_for || "").slice(0, 140))}"</div>${acts}</div></div>`;
     }).join("");
   }
 

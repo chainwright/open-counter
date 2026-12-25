@@ -26,6 +26,12 @@ class PayPalError(Exception):
             detail = body["details"][0].get("issue", "")
         super().__init__(f"PayPal {status} {name} {detail}".strip())
 
+    @property
+    def unsure(self) -> bool:
+        """PayPal didn't answer, or broke while answering: what we asked for may have happened or not. A refusal (4xx)
+        is an answer: it didn't."""
+        return self.status == 0 or self.status >= 500
+
 
 def configured() -> bool:
     return bool(os.environ.get("PAYPAL_CLIENT_ID") and os.environ.get("PAYPAL_CLIENT_SECRET"))
@@ -53,6 +59,25 @@ def _json(r: httpx.Response):
 
 
 def _call(method: str, path: str, json: dict | None = None, request_id: str | None = None, retry: bool = True):
+    """One call. A dropped connection is a PayPalError like any other (status 0). When PayPal breaks or drops the line
+    quickly, a call with a request id is asked once more: the same id can't do the thing twice."""
+    t0 = time.monotonic()
+    try:
+        return _once(method, path, json, request_id, retry)
+    except PayPalError as e:
+        if not (e.unsure and request_id and time.monotonic() - t0 < 5):
+            raise
+    return _once(method, path, json, request_id, retry)
+
+
+def _once(method: str, path: str, json: dict | None, request_id: str | None, retry: bool):
+    try:
+        return _ask(method, path, json, request_id, retry)
+    except httpx.HTTPError as e:
+        raise PayPalError(0, {"name": f"NO_ANSWER {type(e).__name__}"}) from e
+
+
+def _ask(method: str, path: str, json: dict | None, request_id: str | None, retry: bool):
     headers = {"Authorization": f"Bearer {_access_token()}", "Content-Type": "application/json",
                "Prefer": "return=representation"}
     if request_id:  # idempotency: a retried create or capture never doubles the money
@@ -60,7 +85,7 @@ def _call(method: str, path: str, json: dict | None = None, request_id: str | No
     r = httpx.request(method, f"{BASE}{path}", json=json, headers=headers, timeout=30)
     if r.status_code == 401 and retry:
         _token["value"] = None
-        return _call(method, path, json, request_id, retry=False)
+        return _ask(method, path, json, request_id, retry=False)
     if r.status_code >= 400:
         raise PayPalError(r.status_code, _json(r))
     return _json(r) if r.content else {}
@@ -146,8 +171,23 @@ def get_order(pp_id: str) -> dict:
     return _call("GET", f"/v2/checkout/orders/{pp_id}")
 
 
-def capture(pp_id: str, order_id: str) -> dict:
-    return _call("POST", f"/v2/checkout/orders/{pp_id}/capture", {}, request_id=f"capture-{order_id}")
+def capture(pp_id: str, order_id: str, declines: int = 0) -> dict:
+    """declines: how many times PayPal has refused this order's payment. A refusal is final for its request id, so the
+    buyer's next yes is a new request; a call without an answer is repeated under the same one."""
+    return _call("POST", f"/v2/checkout/orders/{pp_id}/capture", {},
+                 request_id=f"capture-{order_id}" + (f"-{declines}" if declines else ""))
+
+
+def taken(pp_order: dict) -> dict | None:
+    """The payment on a PayPal order, if there is one: id, status, what went back, who it ships to."""
+    unit = (pp_order.get("purchase_units") or [{}])[0]
+    pay = unit.get("payments") or {}
+    if not pay.get("captures"):
+        return None
+    c = pay["captures"][0]
+    back = sum(Decimal((r.get("amount") or {}).get("value") or "0") for r in pay.get("refunds") or [] if r.get("status") in (None, "COMPLETED"))
+    return {"id": c["id"], "status": c["status"], "back": float(back), "ship": unit.get("shipping") or {},
+            "payer": ((pp_order.get("payer") or {}).get("name") or {}).get("given_name")}
 
 
 def add_tracking(pp_id: str, capture_id: str, tracking_number: str, carrier: str = "USPS") -> dict:
@@ -193,7 +233,8 @@ def refund(capture_id: str, order_id: str, amount_usd: float | None = None, note
 def create_deposit_invoice(*, order_id: str, shop: dict, rows: list[dict], discount_usd: float, shipping_usd: float,
                            customer: dict, total_usd: float, deposit_share: float = 0.5) -> dict:
     """A PayPal invoice for a made-to-order build: one line per car spec, the volume discount, shipping, and a
-    minimum first payment (the deposit). Sent to the buyer; returns {id, payer_url, deposit_usd}."""
+    minimum first payment (the deposit). Sent to the buyer; returns {id, payer_url, deposit_usd}. If PayPal goes silent
+    while sending it, the buyer may already have it: the error carries invoice_id, and there must be no second way to pay."""
     first, _, last = customer["full_name"].partition(" ")
     deposit = Decimal(money(total_usd * deposit_share))
     who = {"name": {"given_name": first, "surname": last or first}}
@@ -219,8 +260,13 @@ def create_deposit_invoice(*, order_id: str, shop: dict, rows: list[dict], disco
     }
     inv = _call("POST", "/v2/invoicing/invoices", body, request_id=f"invoice-{order_id}")
     iid = inv.get("id") or inv["href"].rsplit("/", 1)[-1]
-    sent = _call("POST", f"/v2/invoicing/invoices/{iid}/send", {"send_to_invoicer": False, "send_to_recipient": True},
-                 request_id=f"invoice-send-{order_id}")
+    try:
+        sent = _call("POST", f"/v2/invoicing/invoices/{iid}/send", {"send_to_invoicer": False, "send_to_recipient": True},
+                     request_id=f"invoice-send-{order_id}")
+    except PayPalError as e:
+        if e.unsure:
+            e.invoice_id = iid
+        raise
     return {"id": iid, "payer_url": sent.get("href") or f"https://www.sandbox.paypal.com/invoice/p/#{iid}",
             "deposit_usd": float(deposit)}
 

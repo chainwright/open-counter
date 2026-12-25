@@ -480,10 +480,12 @@ def counts(o: dict) -> bool:
 
 
 def received_usd(o: dict) -> float:
-    """What the buyer has actually paid. An invoice knows the amount: a deposit is the deposit, not the whole price."""
+    """What the buyer has paid and Lena still has. An invoice knows the amount: a deposit is the deposit, not the whole
+    price. Money she sent back in PayPal ("five dollars off for the scratch") is not hers any more."""
+    back = float(o.get("refunded_usd") or 0)
     if o.get("status") == "deposit_paid" or (o.get("status") in ("paid", "shipped") and o.get("paid_usd")):
-        return round(float(o.get("paid_usd") or 0), 2)
-    return round(float(o.get("total_usd") or 0), 2) if o.get("status") in ("paid", "shipped") else 0.0
+        return round(float(o.get("paid_usd") or 0) - back, 2)
+    return round(float(o.get("total_usd") or 0) - back, 2) if o.get("status") in ("paid", "shipped") else 0.0
 
 
 def period_start(days: int, at: float | None = None) -> float:
@@ -494,10 +496,11 @@ def period_start(days: int, at: float | None = None) -> float:
 
 def replace_older(order_id: str, mine) -> None:
     """A changed cart: the chat's earlier stock orders that nobody has approved yet can't be paid any more. `mine` are
-    the ids of this chat's own orders; the shopper's words are never compared, two people can say the same thing."""
+    the ids of this chat's own orders; the shopper's words are never compared, two people can say the same thing. One the
+    buyer has approved while PayPal was silent stays: its money may be in."""
     for oid in dict.fromkeys(mine):
         o = order(oid)
-        if o and oid != order_id and o.get("kind") != "commission" and o["status"] == "awaiting_approval":
+        if o and oid != order_id and o.get("kind") != "commission" and o["status"] == "awaiting_approval" and not o.get("unsure"):
             update_order(oid, status="replaced", replaced_by=order_id)
 
 
@@ -578,6 +581,13 @@ def update_order(oid: str, **fields) -> dict:
         o.update(fields)
         _save_orders(all_)
         return o
+
+
+def add_event(oid: str, name: str) -> None:
+    with _lock:
+        all_ = orders()
+        next(x for x in all_ if x["id"] == oid)["events"].append([name, time.time()])
+        _save_orders(all_)
 
 
 def order(oid: str) -> dict | None:

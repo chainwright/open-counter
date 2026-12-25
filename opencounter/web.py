@@ -37,7 +37,7 @@ mcp_app = mcp.streamable_http_app(
         enable_dns_rebinding_protection=True,
         allowed_hosts=[_host, "127.0.0.1:*", "localhost:*"],
         allowed_origins=[counter.PUBLIC_URL, "http://127.0.0.1:*", "http://localhost:*"]))
-_listeners: set[asyncio.Queue] = set()
+_listeners: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
 door_app = counter_door.asgi(counter.PUBLIC_URL, _host)   # each maker's counter: /c/<slug>/mcp/ (mounted at the end)
 
 
@@ -184,7 +184,7 @@ def _order_names(o: dict) -> list[str]:
                                                   (o.get("contact") or {}).get("name"), (o.get("ship_to") or {}).get("name")))
 
 
-_PRIVATE = ("pending_ship", "approve_url", "paypal_order_id", "invoice_id", "capture_id", "visitor", "payer", "error", "payee_email")
+_PRIVATE = ("pending_ship", "unsure", "declines", "approve_url", "paypal_order_id", "invoice_id", "capture_id", "visitor", "payer", "error", "payee_email")
 
 
 def _mask_order(o: dict | None, visitor: str = "", full: bool = False) -> dict | None:
@@ -204,8 +204,9 @@ def _mask_order(o: dict | None, visitor: str = "", full: bool = False) -> dict |
 
 def _announce(kind: str, o: dict):
     msg = {"kind": kind, "order": _mask_order(o), "at": time.time()}
-    for q in list(_listeners):
-        q.put_nowait(msg)
+    for loop, q in list(_listeners):   # payments are settled on worker threads; the queues belong to the page's loop
+        with contextlib.suppress(RuntimeError):   # a loop that has closed
+            loop.call_soon_threadsafe(q.put_nowait, msg)
 
 
 @app.get("/api/health")
@@ -656,34 +657,112 @@ def api_order_ship_to(oid: str, req: Request):
 
 
 # ---- PayPal: the human approved (or cancelled) ----
-_settling = threading.Lock()
+_settling = threading.RLock()
+OPEN = ("awaiting_approval", "error")   # the only orders whose payment may still be taken
 
 
 def _settle(oc: str) -> dict:
     """Capture an approved order and hand it to Lena. Called from the buyer's return to the site AND from PayPal's
     CHECKOUT.ORDER.APPROVED webhook, so a buyer who approves and closes the tab still gets their order.
-    One at a time, and the capture carries a PayPal-Request-Id, so the two paths can never charge twice."""
+    One at a time, and the capture carries a PayPal-Request-Id, so the two paths can never charge twice.
+    Raises PayPalError when there is no payment: `unsure` when PayPal went silent and even its own record can't be read."""
     with _settling:
         o = shop.order(oc)
-        if o["status"] in ("paid", "shipped", "refunded_out_of_stock", "refund_due", "refunded", "replaced", "cancelled"):
-            return o   # already settled, or replaced by a newer order from the same chat: never captured
-        cap = paypal.capture(o["paypal_order_id"], oc)
-        unit = cap["purchase_units"][0]
-        c = unit["payments"]["captures"][0]
-        ship, payer = unit.get("shipping", {}), cap.get("payer", {}).get("name", {}).get("given_name")
-        if c["status"] != "COMPLETED":   # PayPal is still checking: keep who it's for, _cleared() finishes it
-            return shop.update_order(oc, status="pending", capture_id=c["id"], pending_ship=ship, payer=payer)
-        return _captured(oc, c["id"], ship, payer)
+        if o["status"] not in OPEN or not o.get("paypal_order_id"):
+            return o   # settled, on its way, taken back, or replaced by a newer order from the same chat: never captured
+        try:
+            cap = paypal.capture(o["paypal_order_id"], oc, **({"declines": o["declines"]} if o.get("declines") else {}))
+        except paypal.PayPalError as e:
+            # no answer, or "already captured": PayPal's own record of the order says whether the money is in
+            cap = paypal.get_order(o["paypal_order_id"])   # if that fails too, nobody knows, and that is what is raised
+            if not paypal.taken(cap):
+                raise e
+        return _booked(oc, paypal.taken(cap))
+
+
+def _booked(oc: str, t: dict) -> dict:
+    """Write down a payment as PayPal has it, whatever we believed before. Called under _settling."""
+    if t["status"] == "PENDING":   # PayPal is still checking: keep who it's for, _cleared() finishes it
+        return shop.update_order(oc, status="pending", capture_id=t["id"], pending_ship=t["ship"], payer=t["payer"], unsure=None)
+    if t["status"] in ("DECLINED", "FAILED"):
+        return shop.update_order(oc, status="payment_failed", capture_id=t["id"], unsure=None)
+    if t["status"] == "REFUNDED":
+        return shop.update_order(oc, status="refunded", capture_id=t["id"], unsure=None)
+    if t["back"]:
+        shop.update_order(oc, refunded_usd=t["back"])
+    return _captured(oc, t["id"], t["ship"], t["payer"])
+
+
+def _try(oc: str) -> tuple[dict, str]:
+    """_settle, with what to tell the buyer when there is no payment: (order, "") or (order, why). "silent": PayPal may
+    have taken the money, so nobody says it didn't; the order stays open and is looked at again."""
+    with _settling:
+        try:
+            return _settle(oc), ""
+        except paypal.PayPalError as e:
+            if e.unsure:
+                return shop.update_order(oc, status="awaiting_approval", unsure=time.time()), "silent"
+            if "ORDER_NOT_APPROVED" in str(e):
+                return shop.update_order(oc, unsure=None), "not_approved"
+            o = shop.order(oc)
+            shop.update_order(oc, status="error", error=str(e), unsure=None, declines=(o.get("declines") or 0) + 1)
+            return shop.order(oc), "maker" if paypal.payee_refused(e) else "refused"
+
+
+NO_PAYMENT = {   # why -> title, words, HTTP status
+    "silent": ("PayPal is slow to answer", "We don't know yet if the payment went through. Please don't pay again: your order is kept, "
+               "and its receipt page shows the payment as soon as PayPal confirms it.", 503),
+    "not_approved": ("Not approved in PayPal yet", "Nothing was charged. Use the PayPal button on your receipt and approve the order there.", 409),
+    "maker": ("PayPal couldn't pay this maker", "PayPal refused the maker's account, so the payment wasn't taken. Nothing was charged.", 502),
+    "refused": ("PayPal couldn't finish the payment", "Nothing was charged. Go back and try again in a minute, or choose another way to "
+                "pay inside PayPal.", 502)}
+
+
+NOT_PAID = {   # the buyer said yes in PayPal and the order is not theirs (yet): what the chat says instead of "Paid"
+    "pending": "PayPal is still checking the payment. Nothing else to do: Lena gets the order as soon as it clears.",
+    "refunded_out_of_stock": "Sorry, it sold a moment before you paid. PayPal has refunded you in full.",
+    "refund_due": "Sorry, it sold a moment before you paid. The maker refunds you in full from her PayPal account.",
+    "replaced": "You changed the order in this chat, so this receipt can't be paid and nothing was charged. Pay the newest one.",
+    "cancelled": "This order was cancelled and nothing was charged. Ask for a fresh receipt."}
 
 
 def _cleared(oc: str, capture_id: str) -> dict:
     """PayPal's word that a payment has gone through. One that waited in 'pending' is finished here, like any other:
-    the car leaves the shelf (or the buyer is refunded if it's gone), the dates follow the address."""
+    the car leaves the shelf (or the buyer is refunded if it's gone), the dates follow the address. PayPal's word also
+    wins over ours: an order we had written off, because the answer got lost, is paid."""
     with _settling:
         o = shop.order(oc)
-        if o["status"] not in ("awaiting_approval", "pending"):
+        if o["status"] not in (*OPEN, "pending", "cancelled", "replaced"):
             return o
+        if o["status"] != "pending" and o.get("paypal_order_id"):   # we never saw the payment itself: read it
+            t = paypal.taken(paypal.get_order(o["paypal_order_id"]))
+            if t and t["status"] != "PENDING":
+                return _booked(oc, t)
         return _captured(oc, capture_id or o.get("capture_id") or "", o.get("pending_ship") or {}, o.get("payer"))
+
+
+def _payment_event(oc: str, kind: str, res: dict) -> None:
+    """One of PayPal's messages about an order. They come late, twice and in any order, so each is held against what the
+    order already is. Raises PayPalError when PayPal should send it again."""
+    with _settling:
+        shop.add_event(oc, f"webhook:{kind}")
+        o = shop.order(oc)
+        if kind == "CHECKOUT.ORDER.APPROVED" and o["status"] in OPEN:
+            # approved in PayPal but the buyer never came back to the site: finish it here
+            if _try(oc)[1] == "silent":
+                raise paypal.PayPalError(0, "ask me again")
+        elif kind == "PAYMENT.CAPTURE.COMPLETED":
+            _cleared(oc, str(res.get("id") or ""))
+        elif kind == "PAYMENT.CAPTURE.DENIED" and o["status"] in (*OPEN, "pending"):
+            _announce("refunded", shop.update_order(oc, status="payment_failed", unsure=None))
+        elif kind == "PAYMENT.CAPTURE.REVERSED" and o["status"] not in ("refunded", "refunded_out_of_stock"):
+            _announce("refunded", shop.update_order(oc, status="reversed", unsure=None))
+        elif kind == "PAYMENT.CAPTURE.REFUNDED" and o["status"] not in ("refunded_out_of_stock", "reversed"):
+            # the whole amount, or a part of it ("five dollars back for the scratch"): the order stands then
+            so_far = ((res.get("seller_payable_breakdown") or {}).get("total_refunded_amount") or res.get("amount") or {}).get("value")
+            back = max(float(so_far or o["total_usd"]), float(o.get("refunded_usd") or 0))
+            whole = back >= o["total_usd"] - .005
+            _announce("refunded", shop.update_order(oc, refunded_usd=back, **({"status": "refunded", "unsure": None} if whole else {})))
 
 
 def _dates_from(o: dict, state: str, paid: float) -> dict:
@@ -713,14 +792,13 @@ def _captured(oc: str, capture_id: str, ship: dict, payer: str | None) -> dict:
         try:
             paypal.refund(capture_id, oc, note="Sorry, the last one sold a moment before your payment. Full refund.")
         except paypal.PayPalError:
-            if not o.get("payee_email"):
-                raise
-            # the money sits in the maker's own PayPal account, which only she can refund from: tell her, loudly
-            o = shop.update_order(oc, status="refund_due", capture_id=capture_id,
+            # the money sits in the maker's own PayPal account, which only she can refund from, or PayPal didn't do ours:
+            # the payment is in, so say so and tell her, loudly
+            o = shop.update_order(oc, status="refund_due", capture_id=capture_id, unsure=None,
                                   note="Sold out before payment: refund this buyer in full from your PayPal account.")
             _announce("refund_due", o)
             return o
-        o = shop.update_order(oc, status="refunded_out_of_stock", capture_id=capture_id)
+        o = shop.update_order(oc, status="refunded_out_of_stock", capture_id=capture_id, unsure=None)
         _announce("refunded", o)
         return o
     real_state = (ship.get("address", {}).get("admin_area_1") or "").upper()
@@ -731,20 +809,35 @@ def _captured(oc: str, capture_id: str, ship: dict, payer: str | None) -> dict:
     if ship:
         extra["ship_to"] = {"name": ship.get("name", {}).get("full_name"),
                             "city": ship.get("address", {}).get("admin_area_2"), "state": real_state}
-    o = shop.update_order(oc, status="paid", capture_id=capture_id, paid_at=time.time(), payer=payer, **extra)
+    o = shop.update_order(oc, status="paid", capture_id=capture_id, paid_at=time.time(), payer=payer, unsure=None, **extra)
     _announce("paid", o)
     return o
 
 
+INVOICE_IS = {"PAID": "paid", "MARKED_AS_PAID": "paid", "PAID_EXTERNAL": "paid", "PARTIALLY_PAID": "deposit_paid",
+              "CANCELLED": "cancelled", "AUTO_CANCELLED": "cancelled",
+              "REFUNDED": "refunded", "MARKED_AS_REFUNDED": "refunded", "REFUNDED_EXTERNAL": "refunded"}
+
+
 def _sync_invoice(oc: str) -> dict:
-    """Read a made-to-order invoice back from PayPal: deposit paid → Lena builds; fully paid → ready to ship."""
+    """Read a made-to-order invoice back from PayPal: deposit paid → Lena builds; fully paid → ready to ship; the money
+    returned, all of it or a part, is off her books."""
+    with _settling:
+        return _invoice_now(oc)
+
+
+def _invoice_now(oc: str) -> dict:
     o = shop.order(oc)
     inv = paypal.get_invoice(o["invoice_id"])
     paid = float(((inv.get("payments") or {}).get("paid_amount") or {}).get("value") or 0)
-    st = {"PAID": "paid", "MARKED_AS_PAID": "paid", "PARTIALLY_PAID": "deposit_paid",
-          "CANCELLED": "cancelled"}.get(inv.get("status"), o["status"])
+    back = float(((inv.get("refunds") or {}).get("refund_amount") or {}).get("value") or 0)
+    st = INVOICE_IS.get(inv.get("status"), o["status"])
+    if inv.get("status") == "PARTIALLY_REFUNDED":
+        st = "paid" if paid >= o["total_usd"] - .005 else "deposit_paid"
+    if st == "paid" and o["status"] == "shipped":
+        st = "shipped"   # PayPal repeats "paid"; the cars are on their way all the same
     fields = {"paid_usd": paid, "invoice_status": inv.get("status"), "invoice_checked": time.time(),
-              "invoice_via": inv.get("_via")}   # PayPal Agent Toolkit, or the REST fallback
+              "refunded_usd": back, "invoice_via": inv.get("_via")}   # PayPal Agent Toolkit, or the REST fallback
     if st != o["status"]:
         fields["status"] = st
         if st in ("paid", "deposit_paid") and not o.get("paid_at"):
@@ -776,12 +869,14 @@ async def paypal_approved(req: Request):
         raise HTTPException(404, "Unknown order.")
     if o.get("visitor", "").startswith("webhook-only-test"):
         return {"status": o["status"]}
-    try:
-        o = _settle(oc)
-    except paypal.PayPalError as e:
-        shop.update_order(oc, status="error", error=str(e))
-        return JSONResponse({"error": "PayPal could not complete the payment. Nothing was charged."}, 502)
-    return {"status": o["status"], "thanks": f"/thanks/{oc}"}
+    o, why = await asyncio.to_thread(_try, oc)
+    if why:
+        title, words, code = NO_PAYMENT[why]
+        return JSONResponse({"error": f"{title}. {words}", "status": o["status"], "paid": False, "again": why != "silent",
+                             "thanks": f"/thanks/{oc}"}, code)
+    paid = o["status"] in ("paid", "shipped")
+    return {"status": o["status"], "paid": paid, "thanks": f"/thanks/{oc}",
+            **({} if paid else {"say": NOT_PAID.get(o["status"], "This order isn't open any more. Its receipt page says why.")})}
 
 
 def _note(title: str, text: str, code: int = 200) -> HTMLResponse:
@@ -807,22 +902,20 @@ def paypal_return(oc: str, token: str = ""):
         # test path: the return page stays out of it, as if the buyer had closed the tab; PayPal's webhook settles it
         return _note("Approved in PayPal", f"Order {oc} is finished by PayPal's webhook, not by this page. "
                      "Lena's back office shows it as paid in a few seconds.")
-    try:
-        _settle(oc)
-    except paypal.PayPalError as e:
-        shop.update_order(oc, status="error", error=str(e))
-        if paypal.payee_refused(e):
-            return _note("PayPal couldn't pay this maker", "PayPal refused the maker's account, so the payment "
-                         "wasn't taken. Nothing was charged.", 502)
-        return _note("PayPal couldn't finish the payment", "Nothing was charged. Go back and try again in a minute.", 502)
+    why = _try(oc)[1]
+    if why:
+        return _note(*NO_PAYMENT[why])
     return RedirectResponse(f"/thanks/{oc}")
 
 
 @app.get("/paypal/cancel")
 def paypal_cancel(oc: str):
-    o = shop.order(oc)
-    if o and o["status"] == "awaiting_approval":
-        _announce("cancelled", shop.update_order(oc, status="cancelled"))
+    with _settling:
+        o = shop.order(oc)
+        if o and o["status"] == "awaiting_approval" and o.get("paypal_order_id") and not o.get("unsure"):
+            _announce("cancelled", shop.update_order(oc, status="cancelled"))
+        elif o and o["status"] != "cancelled":   # an old tab, or the Back button after paying: show the order as it is
+            return RedirectResponse(f"/thanks/{oc}")
     return _note("Cancelled", "Nothing was charged. Your chat is still there if you want to change the order.")
 
 
@@ -879,6 +972,12 @@ def thanks(oc: str):
         "deposit_paid": ("Deposit in. Lena starts building.", f"The rest of {total} is due before it ships.",
                          [("The balance", "PayPal sends you the invoice for the rest when the cars are ready.")]),
     }.get(status, ("Order received.", "Lena has it.", []))
+    if status == "awaiting_approval" and o.get("unsure"):
+        head, lead = "PayPal is slow to answer.", "We don't know yet if your payment went through. Please don't pay again."
+        steps = [("What happens next", "We ask PayPal again. As soon as it confirms, this page shows it and Lena has your order.")]
+    if status == "awaiting_approval" and o.get("invoice_id"):
+        lead, steps = f"{total}. PayPal sent the invoice to your email.", [
+            ("Pay the deposit on PayPal's page", f"${o.get('deposit_usd') or 0:.2f} now, or the whole price."), ("Then Lena starts", "This page shows it as soon as PayPal tells us.")]
     if o.get("kind") == "commission" and status == "paid" and any(e_[0] == "deposit_paid" for e_ in o.get("events", [])):
         # the rest of the price came in after the deposit: the cars are built, they don't start now
         head, lead = "Paid in full. Thank you!", f"{total} through PayPal, deposit and balance. Lena has your order."
@@ -889,6 +988,8 @@ def thanks(oc: str):
         steps = [("Lena builds it", f"{q.get('total_cars')} car{'' if q.get('total_cars') == 1 else 's'}, about {shop.weeks(q.get('build_weeks'))}; she may call you about the details."),
                  ("It ships", f"About {_day(est.get('ships_on', ''))}, and PayPal sends you the tracking."),
                  ("It arrives", f"Between {_day(est.get('arrives_earliest', ''))} and {_day(est.get('arrives_latest', ''))}.")]
+    if o.get("refunded_usd") and status in ("paid", "shipped", "deposit_paid"):
+        lead += f" ${o['refunded_usd']:.2f} of it went back to you through PayPal."
     photo = f"/media/{e(item['photo'])}" if item.get("photo") else "/media/hero.jpg"
     brand = "Small Garage"
     if o.get("kind") == "counter":   # an order from another maker's counter: her name, her photo
@@ -958,22 +1059,19 @@ async def webhook(req: Request):
         inv = res.get("invoice") or res
         oc = (inv.get("detail") or {}).get("invoice_number")
         if oc and shop.order(oc) and shop.order(oc).get("invoice_id"):
-            await asyncio.to_thread(_sync_invoice, oc)
+            try:
+                await asyncio.to_thread(_sync_invoice, oc)
+            except paypal.PayPalError:
+                return JSONResponse({"ok": False, "again": True}, 503)
         return {"ok": True}
     oc = res.get("custom_id") or (res.get("purchase_units") or [{}])[0].get("custom_id")
     o = shop.order(oc) if oc else None
     if not o:
         return {"ok": True, "ignored": "not our order"}
-    shop.update_order(oc, events=o["events"] + [[f"webhook:{kind}", time.time()]])
-    if kind == "CHECKOUT.ORDER.APPROVED" and o["status"] == "awaiting_approval":
-        # approved in PayPal but the buyer never came back to the site: finish it here
-        await asyncio.to_thread(_settle, oc)
-    elif kind == "PAYMENT.CAPTURE.COMPLETED" and o["status"] in ("awaiting_approval", "pending"):
-        await asyncio.to_thread(_cleared, oc, str(res.get("id") or ""))
-    elif kind in ("PAYMENT.CAPTURE.DENIED", "PAYMENT.CAPTURE.REVERSED"):
-        _announce("refunded", shop.update_order(oc, status="payment_failed" if kind.endswith("DENIED") else "reversed"))
-    elif kind == "PAYMENT.CAPTURE.REFUNDED" and shop.order(oc)["status"] != "refunded_out_of_stock":
-        _announce("refunded", shop.update_order(oc, status="refunded"))
+    try:
+        await asyncio.to_thread(_payment_event, oc, kind, res)
+    except paypal.PayPalError:
+        return JSONResponse({"ok": False, "again": True}, 503)   # PayPal sends it again for three days
     return {"ok": True}
 
 
@@ -1037,7 +1135,9 @@ async def studio_llm_turn(req: Request):
 def maker_orders(req: Request):
     # made-to-order invoices: if a webhook was missed, look again (at most once a minute per order)
     for o in shop.orders():
-        if (o.get("invoice_id") and not o.get("sample") and o["status"] in ("awaiting_approval", "deposit_paid")
+        if o.get("unsure") and time.time() - o["unsure"] > 60:   # PayPal was silent when this buyer paid: ask it again
+            _try(o["id"])
+        if (o.get("invoice_id") and not o.get("sample") and o["status"] in ("awaiting_approval", "deposit_paid", "error")
                 and time.time() - o.get("invoice_checked", 0) > 60):
             try:
                 _sync_invoice(o["id"])
@@ -1063,7 +1163,11 @@ async def maker_tracking(oid: str, req: Request):
         raise HTTPException(400, "Enter the carrier's tracking number.")
     note = "kept on the order"
     if o.get("paypal_order_id") and o.get("capture_id") and not o.get("sample"):
-        paypal.add_tracking(o["paypal_order_id"], o["capture_id"], num, b.get("carrier", "USPS"))
+        try:
+            await asyncio.to_thread(paypal.add_tracking, o["paypal_order_id"], o["capture_id"], num, b.get("carrier", "USPS"))
+        except paypal.PayPalError as e:
+            raise HTTPException(502, "PayPal didn't answer, so the buyer isn't told yet. Try again in a minute." if e.unsure else
+                                "PayPal didn't take the tracking number: look at this payment in PayPal before you ship.")
         note = "sent to PayPal; the buyer is told"
     o = shop.update_order(oid, status="shipped", tracking={"number": num, "carrier": b.get("carrier", "USPS"), "note": note})
     _announce("shipped", o)
@@ -1353,7 +1457,10 @@ def request_balance(oid: str, req: Request):
         raise HTTPException(400, "The balance is asked for after the deposit is in, and only until it's paid.")
     if o.get("balance_requested") and time.time() - o["balance_requested"] < 3600:
         raise HTTPException(429, "A reminder already went out in the last hour.")
-    sent = paypal.remind_invoice(o["invoice_id"], "Your hand-built cars are finished. Pay the balance and they ship the next day.")
+    try:
+        sent = paypal.remind_invoice(o["invoice_id"], "Your hand-built cars are finished. Pay the balance and they ship the next day.")
+    except paypal.PayPalError:
+        raise HTTPException(502, "PayPal didn't send the reminder. Try again in a minute.")
     return _mask_order(shop.update_order(oid, balance_requested=time.time(), balance_via=(sent or {}).get("_via")))
 
 
@@ -1407,7 +1514,8 @@ async def maker_request_status(rid: str, req: Request):
 @app.get("/api/maker/feed")
 async def maker_feed():
     q: asyncio.Queue = asyncio.Queue()
-    _listeners.add(q)
+    me = (asyncio.get_running_loop(), q)
+    _listeners.add(me)
 
     async def stream():
         try:
@@ -1419,7 +1527,7 @@ async def maker_feed():
                 except asyncio.TimeoutError:
                     yield ": ping\n\n"
         finally:
-            _listeners.discard(q)
+            _listeners.discard(me)
     return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 

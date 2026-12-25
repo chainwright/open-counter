@@ -279,9 +279,14 @@ def checkout(slug: str, qty: int, state: str, visitor: str = "", item_id: str = 
     try:
         pp = paypal.create_order(**args, payee_email=to or None)
     except paypal.PayPalError as e:
-        if not (to and paypal.payee_refused(e) and paypal.sandbox()):
+        again = to and paypal.payee_refused(e) and paypal.sandbox()
+        try:
+            if not again:
+                raise
+            pp, to = paypal.create_order(**args), ""
+        except paypal.PayPalError as e2:   # no PayPal order, so nobody can pay this one: it isn't waiting for a buyer
+            shop.update_order(o["id"], status="error", error=str(e2))
             raise
-        pp, to = paypal.create_order(**args), ""
         note = "PayPal didn't accept the maker's PayPal email, so this sandbox payment goes to the Open Counter demo merchant."
     link = paypal.approve_link(pp)
     paid_to_ = (f"{c['maker']}'s own PayPal account" if to else
