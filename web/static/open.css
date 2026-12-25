@@ -44,7 +44,10 @@ select{background:#0B0C0E;border:1px solid var(--hair);color:#fff;border-radius:
 .srcs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}.srcs button{background:#0B0C0E;border:1px solid var(--hair);color:#C9CDD1;border-radius:8px;padding:7px 11px;font:13px "Geist";cursor:pointer}.srcs button.on{border-color:var(--cyan);color:var(--cyan)}
 .items{width:100%;border-collapse:collapse;margin-top:6px}.items td{padding:4px 3px;vertical-align:top}.items input{width:100%;padding:8px}.items .n{width:86px}.items .x{width:34px}
 .items .x button{background:none;border:1px solid var(--hair);color:var(--mute);border-radius:8px;width:30px;height:34px;cursor:pointer}
-@media (max-width:560px){.items .n{width:64px}.items input{font-size:14px;padding:7px}.range li{flex-direction:column;gap:4px}}
+/* on a phone each item is two lines: its whole name, then price and how many (names were cut to a few letters) */
+@media (max-width:560px){.items thead{display:none}.items tbody tr{display:grid;grid-template-columns:1fr 1fr 34px;gap:2px 6px;padding:8px 0;border-top:1px solid var(--hair)}
+.items td{padding:2px 0}.items td:first-child{grid-column:1/-1}.items .n{width:auto;display:flex;align-items:center;gap:6px}.items .n::before{content:"$";color:var(--mute);font-size:13px}
+.items .n+.n::before{content:"Qty"}.items input{font-size:16px;padding:8px;min-width:0}.range li{flex-direction:column;gap:4px}}
 .smp{margin-top:8px;background:none;border:1px solid var(--hair);color:var(--cyan);border-radius:10px;padding:8px 12px;font:13px "Geist";cursor:pointer}
 textarea{width:100%;resize:vertical}
 body:not(.mode-range) .range-only,body.mode-range .one-only,.range-only[hidden]{display:none!important}

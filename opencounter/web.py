@@ -449,7 +449,7 @@ async def open_parse_image(req: Request):
 async def open_parse_url(req: Request):
     """The maker's own shop page → items for her to check. The fetch is guarded (opencounter/webfetch.py): https,
     public addresses only (checked again after every redirect, connection pinned to the checked address), 8 s,
-    2 MB, HTML only, no cookies; rate-limited per network and per browser before anything is fetched."""
+    5 MB, HTML only, no cookies; rate-limited per network and per browser before anything is fetched."""
     stop = _open_guard(req)
     if stop:
         return stop

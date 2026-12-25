@@ -9,7 +9,7 @@
     text: "NVIDIA Nemotron (on Nebius) reads your list; if it's busy, simple rules read it instead. A price is kept only if you wrote that number. You check every line before anything opens.",
   };
   NOTES.photo = "NVIDIA Nemotron VL (on Nebius) reads the prices in your photo. The photo is read once and not kept. A photo has no typed text to check prices against, so check every price before you open.";
-  NOTES.url = "Our server opens that one page once (public https pages only, up to 2 MB, no cookies). Products come from the page's own product data when it has it; otherwise NVIDIA Nemotron reads the page's text, and a price is kept only if it's written on the page.";
+  NOTES.url = "Our server opens that page once, and your shop's \"all products\" page if the first one shows only a few (public https pages only, up to 5 MB each, no cookies). Products come from the page's own product links and product data, with no AI, and sold-out ones stay out; a page with neither is read as text by NVIDIA Nemotron, and a price is kept only if it's written on the page.";
   NOTES.instagram = "Instagram doesn't let other sites read its pages, and we don't scrape it. So the Instagram route is screenshots: NVIDIA Nemotron VL (on Nebius) reads the product, price and caption from each one. Screenshots are read once and not kept. Check every price before you open.";
   let board = "", shots = [];
   const READERS = {

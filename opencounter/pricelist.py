@@ -13,7 +13,7 @@ import re
 import time
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
-from . import shopper
+from . import shopper, storefront
 
 MAX_ITEMS = 12
 MAX_TEXT = 6000          # characters of a pasted list that are read; a route refuses far bigger bodies outright
@@ -45,8 +45,23 @@ def clean_text(v, limit: int) -> str:
     t = re.sub(r"<(script|style)\b.*?(</\1\s*>|$)", " ", str(v or ""), flags=re.I | re.S)
     t = re.sub(r"<[^>]*>", " ", t)
     t = re.sub(r"[<>{}\[\]`\\\x00-\x1f\x7f]", " ", t)
-    t = shopper.BRANDS.sub("", t)
-    return re.sub(r"\s+", " ", t).strip()[:limit].strip()
+    t = CAR_MAKERS.sub("", t)
+    return _cut(re.sub(r"\s+", " ", t).strip(), limit)
+
+
+# A maker's own words for her own things: only names that can't be anything but a car company's come out. The shop
+# agent's longer list (shopper.BRANDS) also holds charger, beetle, lincoln, mercury, challenger, cougar, jaguar: a
+# charger is a big dinner plate, and "Beetle brooch $18" is a brooch.
+CAR_MAKERS = re.compile(r"\b(porsche|chevrolet|chevy|camaro|chevelle|plymouth barracuda|pontiac|oldsmobile|ferrari|mercedes[- ]benz|"
+                        r"bmw|volkswagen|aston martin|corvette|ford mustang|dodge charger|dodge challenger|lamborghini)\b", re.I)
+
+
+def _cut(t: str, limit: int) -> str:
+    """At most limit characters, ending on a whole word."""
+    if len(t) <= limit:
+        return t
+    head = t[:limit + 1].rsplit(" ", 1)[0] if " " in t[:limit + 1] else t[:limit]
+    return re.sub(r"[\s,;:–—-]+(?:(?:by|in|with|and|for|of|the|a|an|to|on|from|or|&)\b\s*)*$", "", head[:limit] + " ").strip()
 
 
 def clean_name(v) -> str:
@@ -55,15 +70,22 @@ def clean_name(v) -> str:
     t = clean_text(v, 200)
     if INSTRUCTION.search(t):
         return ""
-    t = t.strip(_SEP)[:60].strip(_SEP)
-    if _NOT_A_PRODUCT.fullmatch(t):   # a shop page's price labels, not products
+    t = t.strip(_SEP)
+    if len(t) > 60:   # "… in 14K Gold Fill by Studio MS Indie Jewelry": the maker's name is on the counter already
+        t = re.sub(r"(?<=.{15}) by [A-Z].*$", "", t)
+    t = _cut(t, 60).strip(_SEP)
+    if storefront.LABEL.fullmatch(t) or _NOT_A_PRODUCT.fullmatch(t):   # a shop page's labels and offers, not products
         return ""
     return t if re.search(r"[^\W\d_]", t) else ""
 
 
 _NOT_A_PRODUCT = re.compile(r"(?:(?:sale|regular|unit|our|your|list|special|original)\s+)?price|save|sale|from|now|was|"
                             r"only|each|subtotal|total|shipping|tax|free shipping|add to cart|buy now|sold out|"
-                            r"starting at|compare at|you save|reg\.?|msrp|usd|us", re.I)
+                            r"starting at|compare at|you save|reg\.?|msrp|usd|us|"
+                            r".*\b(?:free (?:us |domestic |ground )?shipping|orders? (?:over|above|of)|use code)\b.*|"
+                            r"per .*|(?:blade |handle |overall |total )?(?:length|width|height|size|diameter|weight)\s*:.*|"
+                            r"spend|get(?: an?)?|\d+ .{2,30} for|"   # "4 ornaments for $36" is a price for four, not a thing
+                            r"(?:january|february|march|april|may|june|july|august|september|october|november|december) \d{1,2}", re.I)
 
 
 def clean_description(v) -> str | None:

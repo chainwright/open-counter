@@ -57,7 +57,8 @@ def draft(image_b64: str, note: str, who=()) -> dict:
         listing = json.loads(m.group(0)) if m else {}
     except json.JSONDecodeError:
         listing = {}
-    clean = lambda v: shopper.BRANDS.sub("", v).strip() if isinstance(v, str) else v
+    from .pricelist import CAR_MAKERS
+    clean = lambda v: CAR_MAKERS.sub("", v).strip() if isinstance(v, str) else v
     listing = {k: ([clean(x) for x in v] if isinstance(v, list) else clean(v)) for k, v in listing.items()}
     return {"listing": listing, "seconds": round(time.time() - t0, 1), "model": VISION}
 
