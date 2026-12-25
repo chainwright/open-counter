@@ -1425,10 +1425,11 @@ def bad_qty(text: str) -> str:
     return m.group("q") if m else ""
 
 
-def run(messages: list[dict], visitor: str = "", who=()) -> dict:
-    """messages: the visible conversation [{role: user|assistant, content}]. Returns the reply, the tool steps,
-    and a checkout (if one was created)."""
+def run(messages: list[dict], visitor: str = "", who=(), chat_orders=()) -> dict:
+    """messages: the visible conversation [{role: user|assistant, content}]. chat_orders: ids of the orders this chat
+    has made. Returns the reply, the tool steps, and a checkout (if one was created)."""
     _VISITOR.set(visitor)
+    chat_orders = list(chat_orders)
     answered = _news_answer(messages) or _notify_answer(messages)
     if answered:
         return answered
@@ -1515,10 +1516,8 @@ def run(messages: list[dict], visitor: str = "", who=()) -> dict:
             if out.get("ok"):
                 steps.append({"tool": "start_checkout", "label": LABELS["start_checkout"], "args": args,
                               "result": _summary("start_checkout", out), "ms": int((time.time() - t0) * 1000)})
-                for o in shop.orders():   # only the newest stock order from this chat can be paid
-                    if (o["id"] != out["order_id"] and o.get("kind") != "commission" and o["status"] == "awaiting_approval"
-                            and o.get("asked_for", "")[:60] == asked[:60]):
-                        shop.update_order(o["id"], status="replaced", replaced_by=out["order_id"])
+                shop.replace_older(out["order_id"], chat_orders)   # only the newest stock order from this chat can be paid
+                chat_orders.append(out["order_id"])
                 checkout, by_code = out, True
                 ru = re.search(r"[а-яё]", lang_text, re.I)
                 reply = _must_say(("Спасибо, всё есть. " if ru else "Thanks, that's everything. ")
@@ -1554,10 +1553,8 @@ def run(messages: list[dict], visitor: str = "", who=()) -> dict:
             steps.append({"tool": "start_checkout", "label": LABELS["start_checkout"], "args": args,
                           "result": _summary("start_checkout", out), "ms": 0})
             if out.get("ok"):
-                for o in shop.orders():   # only the newest stock order from this chat can be paid
-                    if (o["id"] != out["order_id"] and o.get("kind") != "commission" and o["status"] == "awaiting_approval"
-                            and o.get("asked_for", "")[:60] == asked[:60]):
-                        shop.update_order(o["id"], status="replaced", replaced_by=out["order_id"])
+                shop.replace_older(out["order_id"], chat_orders)   # only the newest stock order from this chat can be paid
+                chat_orders.append(out["order_id"])
                 checkout, by_code = out, True
                 ru = re.search(r"[а-яё]", lang_text, re.I)
                 reply = _must_say(("Отправлю в " if ru else "It ships to ") + _where(out) + ".",
@@ -1864,12 +1861,10 @@ def run(messages: list[dict], visitor: str = "", who=()) -> dict:
             steps.append({"tool": tc.function.name, "label": LABELS.get(tc.function.name, tc.function.name),
                           "args": args, "result": _summary(tc.function.name, out), "ms": int((time.time() - t0) * 1000)})
             if tc.function.name in ("start_checkout", "start_commission_checkout") and out.get("ok"):
-                if checkout is None and tc.function.name == "start_checkout":
+                if tc.function.name == "start_checkout":
                     # a changed cart: the earlier stock order from this chat is replaced, so only one button can pay
-                    for o in shop.orders():
-                        if (o["id"] != out["order_id"] and o.get("kind") != "commission" and o["status"] == "awaiting_approval"
-                                and o.get("asked_for", "")[:60] == asked[:60]):
-                            shop.update_order(o["id"], status="replaced", replaced_by=out["order_id"])
+                    shop.replace_older(out["order_id"], chat_orders)
+                    chat_orders.append(out["order_id"])
                 checkout = out
             convo.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(out)[:4000]})
     else:

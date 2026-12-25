@@ -12,7 +12,7 @@ import os
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from urllib.parse import urlparse
@@ -184,17 +184,18 @@ def _order_names(o: dict) -> list[str]:
                                                   (o.get("contact") or {}).get("name"), (o.get("ship_to") or {}).get("name")))
 
 
-_PRIVATE = ("approve_url", "paypal_order_id", "invoice_id", "capture_id", "visitor", "payer", "error", "payee_email")
+_PRIVATE = ("pending_ship", "approve_url", "paypal_order_id", "invoice_id", "capture_id", "visitor", "payer", "error", "payee_email")
 
 
 def _mask_order(o: dict | None, visitor: str = "", full: bool = False) -> dict | None:
     """An order for a public page; with Lena's key (full) her own records as they are, minus PayPal secrets."""
     if not o:
         return o
+    sums = {"counts": shop.counts(o), "received_usd": shop.received_usd(o)}   # said once, for every screen
     if full:
-        return {**{k: v for k, v in o.items() if k not in _PRIVATE}, "has_invoice": bool(o.get("invoice_id")), "mine": True}
+        return {**{k: v for k, v in o.items() if k not in _PRIVATE}, **sums, "has_invoice": bool(o.get("invoice_id")), "mine": True}
     st = o.get("ship_to") or {}
-    return {**{k: v for k, v in o.items() if k not in _PRIVATE}, "customer": _mask(o.get("customer")),
+    return {**{k: v for k, v in o.items() if k not in _PRIVATE}, **sums, "customer": _mask(o.get("customer")),
             "contact": _mask(o.get("contact")), "asked_for": _hide_contact(o.get("asked_for") or "", _order_names(o)),
             "ship_to": {**st, "name": _initials(st.get("name"))} if st else st,
             "has_invoice": bool(o.get("invoice_id")),
@@ -620,7 +621,8 @@ async def api_shopper(req: Request):
             k += 1
     try:
         visitor, _ = _who(req)
-        out = await asyncio.to_thread(shopper.run, msgs, visitor, _budget_keys(req))
+        out = await asyncio.to_thread(shopper.run, msgs, visitor, _budget_keys(req),
+                                      shop.chat_orders(str(b.get("conv_id") or ""), visitor))
     except shopper.OverBudget as e:
         return _busy(e)
     if out.get("checkout"):
@@ -668,40 +670,70 @@ def _settle(oc: str) -> dict:
         cap = paypal.capture(o["paypal_order_id"], oc)
         unit = cap["purchase_units"][0]
         c = unit["payments"]["captures"][0]
-        if c["status"] != "COMPLETED":
-            return shop.update_order(oc, status="pending", capture_id=c["id"])
-        ship = unit.get("shipping", {})
-        lines = o.get("lines") or [{"listing_id": o["listing_id"], "qty": o["qty"]}]
-        took = (onboard.take(o["counter"], o["qty"], (o.get("lines") or [{}])[0].get("listing_id") or "")
-                if o.get("kind") == "counter"
-                else True if o.get("kind") == "commission" else shop.take_stock_lines(lines))
-        if not took:
-            try:
-                paypal.refund(c["id"], oc, note="Sorry, the last one sold a moment before your payment. Full refund.")
-            except paypal.PayPalError:
-                if not o.get("payee_email"):
-                    raise
-                # the money sits in the maker's own PayPal account, which only she can refund from: tell her, loudly
-                o = shop.update_order(oc, status="refund_due", capture_id=c["id"],
-                                      note="Sold out before payment: refund this buyer in full from your PayPal account.")
-                _announce("refund_due", o)
-                return o
-            o = shop.update_order(oc, status="refunded_out_of_stock", capture_id=c["id"])
-            _announce("refunded", o)
+        ship, payer = unit.get("shipping", {}), cap.get("payer", {}).get("name", {}).get("given_name")
+        if c["status"] != "COMPLETED":   # PayPal is still checking: keep who it's for, _cleared() finishes it
+            return shop.update_order(oc, status="pending", capture_id=c["id"], pending_ship=ship, payer=payer)
+        return _captured(oc, c["id"], ship, payer)
+
+
+def _cleared(oc: str, capture_id: str) -> dict:
+    """PayPal's word that a payment has gone through. One that waited in 'pending' is finished here, like any other:
+    the car leaves the shelf (or the buyer is refunded if it's gone), the dates follow the address."""
+    with _settling:
+        o = shop.order(oc)
+        if o["status"] not in ("awaiting_approval", "pending"):
             return o
-        real_state = (ship.get("address", {}).get("admin_area_1") or "").upper()
-        extra = {}
-        if real_state and real_state != o["ship_state"]:
-            # The agent guessed one state; PayPal holds the buyer's real address. The estimate follows the address.
-            extra = {"estimate": shop.delivery_estimate(real_state), "agent_state": o["ship_state"],
-                     "ship_state": real_state}
-        o = shop.update_order(oc, status="paid", capture_id=c["id"], paid_at=time.time(),
-                              ship_to={"name": ship.get("name", {}).get("full_name"),
-                                       "city": ship.get("address", {}).get("admin_area_2"),
-                                       "state": real_state},
-                              payer=cap.get("payer", {}).get("name", {}).get("given_name"), **extra)
-        _announce("paid", o)
+        return _captured(oc, capture_id or o.get("capture_id") or "", o.get("pending_ship") or {}, o.get("payer"))
+
+
+def _dates_from(o: dict, state: str, paid: float) -> dict:
+    """Ship and arrival days counted from the day the money came in, not from the day the order was written: a car
+    approved on Friday doesn't ship last Tuesday, and a build starts when the deposit is in."""
+    day = shop.local(paid).date()
+    if o.get("kind") == "commission":
+        day += timedelta(weeks=(o.get("quote") or {}).get("build_weeks") or 0)
+    est = shop.delivery_estimate(state, today=day)
+    if not est["ok"]:
+        return {}
+    if o.get("kind") != "commission":
+        return {"estimate": est}
+    when = {k: est[k] for k in ("ships_on", "arrives_earliest", "arrives_latest", "carrier")}
+    return {"estimate": {"ok": True, **when},
+            "quote": {**(o.get("quote") or {}), "delivery": when, "ready_to_ship_by": est["ships_on"]}}
+
+
+def _captured(oc: str, capture_id: str, ship: dict, payer: str | None) -> dict:
+    """The money is in: take the car off the shelf (or refund), and hand the order to Lena. Called under _settling."""
+    o = shop.order(oc)
+    lines = o.get("lines") or [{"listing_id": o["listing_id"], "qty": o["qty"]}]
+    took = (onboard.take(o["counter"], o["qty"], (o.get("lines") or [{}])[0].get("listing_id") or "")
+            if o.get("kind") == "counter"
+            else True if o.get("kind") == "commission" else shop.take_stock_lines(lines))
+    if not took:
+        try:
+            paypal.refund(capture_id, oc, note="Sorry, the last one sold a moment before your payment. Full refund.")
+        except paypal.PayPalError:
+            if not o.get("payee_email"):
+                raise
+            # the money sits in the maker's own PayPal account, which only she can refund from: tell her, loudly
+            o = shop.update_order(oc, status="refund_due", capture_id=capture_id,
+                                  note="Sold out before payment: refund this buyer in full from your PayPal account.")
+            _announce("refund_due", o)
+            return o
+        o = shop.update_order(oc, status="refunded_out_of_stock", capture_id=capture_id)
+        _announce("refunded", o)
         return o
+    real_state = (ship.get("address", {}).get("admin_area_1") or "").upper()
+    extra = _dates_from(o, real_state or o["ship_state"], shop.now().timestamp())
+    if real_state and real_state != o["ship_state"]:
+        # The agent guessed one state; PayPal holds the buyer's real address. The estimate follows the address.
+        extra |= {"agent_state": o["ship_state"], "ship_state": real_state}
+    if ship:
+        extra["ship_to"] = {"name": ship.get("name", {}).get("full_name"),
+                            "city": ship.get("address", {}).get("admin_area_2"), "state": real_state}
+    o = shop.update_order(oc, status="paid", capture_id=capture_id, paid_at=time.time(), payer=payer, **extra)
+    _announce("paid", o)
+    return o
 
 
 def _sync_invoice(oc: str) -> dict:
@@ -716,7 +748,11 @@ def _sync_invoice(oc: str) -> dict:
     if st != o["status"]:
         fields["status"] = st
         if st in ("paid", "deposit_paid") and not o.get("paid_at"):
-            fields["paid_at"] = time.time()
+            fields |= {"paid_at": time.time(), **_dates_from(o, o.get("ship_state", ""), shop.now().timestamp())}
+        elif st == "paid" and o.get("balance_requested"):   # the cars are finished: they ship the next shipping day
+            est = shop.delivery_estimate(o.get("ship_state", ""))
+            if est["ok"]:
+                fields["estimate"] = {k: est[k] for k in ("ok", "ships_on", "arrives_earliest", "arrives_latest", "carrier")}
     o2 = shop.update_order(oc, **fields)
     if st != o["status"] and st in ("paid", "deposit_paid"):
         _announce("paid", o2)
@@ -832,10 +868,22 @@ def thanks(oc: str):
                               [("Approve in PayPal", "Use the PayPal button in the chat. Until then no money moves."),
                                ("Then Lena gets it", "The moment you approve, the order lands on her phone.")]),
         "cancelled": ("Cancelled.", "Nothing was charged.", [("Changed your mind?", "Your chat is still there.")]),
+        "refunded": ("Refunded.", f"{total} went back to you through PayPal.",
+                     [("Nothing to do", "PayPal shows the refund in your account's activity.")]),
+        "payment_failed": ("The payment didn't go through.", "PayPal declined it, so nothing ships.",
+                           [("Try again", "Go back to the chat and ask for a fresh receipt.")]),
+        "reversed": ("The payment was reversed.", "PayPal took the money back to where it came from, so nothing ships.",
+                     [("Still want the car?", "Go back to the chat and ask for a fresh receipt.")]),
+        "error": ("PayPal couldn't finish the payment.", "Nothing ships yet.",
+                  [("Try again", "Go back to the chat and ask for a fresh receipt.")]),
         "deposit_paid": ("Deposit in. Lena starts building.", f"The rest of {total} is due before it ships.",
                          [("The balance", "PayPal sends you the invoice for the rest when the cars are ready.")]),
     }.get(status, ("Order received.", "Lena has it.", []))
-    if o.get("kind") == "commission" and status == "paid":
+    if o.get("kind") == "commission" and status == "paid" and any(e_[0] == "deposit_paid" for e_ in o.get("events", [])):
+        # the rest of the price came in after the deposit: the cars are built, they don't start now
+        head, lead = "Paid in full. Thank you!", f"{total} through PayPal, deposit and balance. Lena has your order."
+        steps = [("It ships", f"About {_day(est.get('ships_on', ''))}, and PayPal sends you the tracking."), steps[2]]
+    elif o.get("kind") == "commission" and status == "paid":
         q = o.get("quote") or {}
         head, lead = "It's yours. Congratulations!", f"Paid {total} through PayPal. Lena starts building your order."
         steps = [("Lena builds it", f"{q.get('total_cars')} car{'' if q.get('total_cars') == 1 else 's'}, about {shop.weeks(q.get('build_weeks'))}; she may call you about the details."),
@@ -921,10 +969,10 @@ async def webhook(req: Request):
         # approved in PayPal but the buyer never came back to the site: finish it here
         await asyncio.to_thread(_settle, oc)
     elif kind == "PAYMENT.CAPTURE.COMPLETED" and o["status"] in ("awaiting_approval", "pending"):
-        _announce("paid", shop.update_order(oc, status="paid", paid_at=time.time(), capture_id=res.get("id")))
+        await asyncio.to_thread(_cleared, oc, str(res.get("id") or ""))
     elif kind in ("PAYMENT.CAPTURE.DENIED", "PAYMENT.CAPTURE.REVERSED"):
         _announce("refunded", shop.update_order(oc, status="payment_failed" if kind.endswith("DENIED") else "reversed"))
-    elif kind == "PAYMENT.CAPTURE.REFUNDED" and o["status"] != "refunded_out_of_stock":
+    elif kind == "PAYMENT.CAPTURE.REFUNDED" and shop.order(oc)["status"] != "refunded_out_of_stock":
         _announce("refunded", shop.update_order(oc, status="refunded"))
     return {"ok": True}
 
@@ -1047,8 +1095,6 @@ def maker_conversations(req: Request):
     return out
 
 
-_STUCK = re.compile(r"couldn.?t finish|can.?t help|cannot help|unable to|don.?t know|not sure|couldn.?t reach|"
-                    r"try again later|checkout (is|system is) (currently )?offline", re.I)
 _TOOL_TROUBLE = re.compile(r"^(no listing|only \d+|.*not a us state|checkout is offline|paypal could not|ask the person|"
                            r"still needed|before checkout)", re.I)
 _SHOP_TZ = shop.SHOP_TZ   # Columbus, Ohio
@@ -1061,7 +1107,7 @@ def maker_insights(days: int = 30):
     and how well it does (chats that became orders, and the replies where it got stuck)."""
     days = max(1, min(int(days), 366))
     now = shop.now().timestamp()
-    t0 = now - days * 86400
+    t0 = shop.period_start(days)
     listings = {l["id"]: l for l in shop.shop()["listings"]}
     colour = {lid: _PAINT.get((re.search(r"code (\w+-\w)", l.get("paint", "")) or [None, ""])[1], "#8C9096")
               for lid, l in listings.items()}
@@ -1071,23 +1117,24 @@ def maker_insights(days: int = 30):
               for lid, l in listings.items()}
     series["made-to-order"] = {"title": "Made to order", "colour": "#FFE9C7", "units": [0] * days, "usd": 0.0}
     idx = {d: i for i, d in enumerate(labels)}
-    paid = {"paid", "shipped"}
     for o in shop.orders():
-        if o.get("created", 0) < t0 or o.get("status") in ("error", "cancelled", "refunded_out_of_stock"):
+        if o.get("created", 0) < t0 or not shop.counts(o):
             continue
         i = idx.get(day(o["created"]))
         if i is None:
             continue
-        lines = ([{"listing_id": "made-to-order", "qty": o["qty"], "unit_usd": o["total_usd"] / max(o["qty"], 1)}]
+        got = shop.received_usd(o)   # cars only: a stock line carries no shipping, so neither does a build
+        lines = ([{"listing_id": "made-to-order", "qty": o["qty"],
+                   "unit_usd": (got - (o.get("shipping_usd") or 0 if got >= o["total_usd"] else 0)) / max(o["qty"], 1)}]
                  if o.get("kind") == "commission" else o.get("lines") or
                  [{"listing_id": o["listing_id"], "qty": o["qty"], "unit_usd": o["unit_usd"]}])
         for ln in lines:
             s = series.get(ln["listing_id"])
             if s:
                 s["units"][i] += ln["qty"]
-                if o.get("status") in paid:
+                if got:
                     s["usd"] += ln["qty"] * ln["unit_usd"]
-    chats = [c for c in shop.conversations() if c.get("updated", 0) >= t0]
+    chats = [c for c in shop.conversations() if (c.get("started") or c.get("updated", 0)) >= t0]
     heat = [[0] * 24 for _ in range(7)]   # weekday (Mon=0) x hour, messages from shoppers
     stuck = []
     by_id = {o["id"]: o for o in shop.orders()}
@@ -1098,13 +1145,15 @@ def maker_insights(days: int = 30):
                 continue
             lt = datetime.fromtimestamp(t["at"], _SHOP_TZ)   # Lena's time (Columbus), not the server's UTC
             heat[lt.weekday()][lt.hour] += 1
-            why = ("the AI got stuck" if _STUCK.search(t["reply"]) else
+            if misses.deliberate(t):   # the studio's rule: quoting only the listing on safety is the right answer
+                continue
+            why = ("the AI got stuck" if misses.STUCK.search(t["reply"]) else
                    next(("a tool said: " + s.split(" · ", 1)[-1][:80] for s in t["steps"]
                          if _TOOL_TROUBLE.search(s.split(" · ", 1)[-1])), None))
             if why:
                 stuck.append({"chat": c["id"], "at": t["at"], "asked": _hide_contact(t["user"], names)[:160], "why": why})
     turns = sum(len(c["turns"]) for c in chats)
-    with_order = sum(1 for c in chats if c.get("orders"))
+    with_order = sum(1 for c in chats if any(shop.counts(by_id[x]) for x in c.get("orders", []) if x in by_id))
     return {"days": days, "labels": labels, "series": [s | {"id": k} for k, s in series.items()],
             "heat": heat, "chats": len(chats), "messages": turns, "chats_with_order": with_order,
             "conversion": round(100 * with_order / len(chats)) if chats else 0,
@@ -1126,7 +1175,7 @@ def maker_daily(days: int = 14):
             rows[d]["chats"] += 1
     for o in shop.orders():
         d = day(o.get("created", 0))
-        if d in rows and o.get("status") not in ("error", "cancelled", "replaced"):
+        if d in rows and shop.counts(o):
             rows[d]["orders"] += 1
     return [rows[d] for d in labels]
 
@@ -1138,9 +1187,8 @@ def maker_agent_sales(days: int = 7):
     checkout counts once it is started (paid, or still awaiting the buyer's approval in PayPal), so the strip says
     "checkouts", not "sold" (judges v9 09.11); `paid` gives how many of each are paid."""
     days = max(1, min(int(days), 366))
-    t0 = shop.now().timestamp() - days * 86400
-    live = [o for o in shop.orders() if o.get("created", 0) >= t0
-            and o.get("status") not in ("error", "cancelled", "refunded_out_of_stock", "replaced")]
+    t0 = shop.period_start(days)
+    live = [o for o in shop.orders() if o.get("created", 0) >= t0 and shop.counts(o)]
     mcp = [o for o in live if o.get("channel") == "mcp"]
     made = [o for o in live if o.get("kind") == "commission" and o.get("channel") != "mcp"]
     chat = [o for o in live if o not in mcp and o not in made]
@@ -1166,7 +1214,7 @@ def maker_agent_misses(req: Request, days: int = 7):
     convs = shop.conversations()
     orders = shop.orders()
     out = misses.agent_misses(convs, shop.lessons_for(visitor, lena), orders,
-                              since=shop.now().timestamp() - days * 86400, matches=shop.lesson_matches,
+                              since=shop.period_start(days), matches=shop.lesson_matches,
                               viewer=None if lena else visitor, topics=shop.topics)
     if not lena:   # public demo: no names, phones or addresses in what the widget quotes
         chats, by_id = {c["id"]: c for c in convs}, {o["id"]: o for o in orders}
@@ -1286,8 +1334,10 @@ async def coach_set(lid: str, req: Request):
 def maker_customers(req: Request):
     """Buyers from orders; marketing is true only after their own yes in chat. Full details with Lena's key."""
     lena = _who(req)[1]
+    gone = {o["id"] for o in shop.orders() if not shop.counts(o)}   # a cart changed twice is one order, not three
+    cs = [{**c, "orders": [x for x in c.get("orders", []) if x not in gone]} for c in shop.customers()]
     return [({**c, "name": c.get("full_name", ""), "where": ", ".join(x for x in (c.get("city"), c.get("state")) if x)}
-             if lena else _mask(c)) for c in shop.customers()]
+             if lena else _mask(c)) for c in cs]
 
 
 @app.post("/api/maker/orders/{oid}/balance")
@@ -1299,6 +1349,8 @@ def request_balance(oid: str, req: Request):
     visitor, lena = _who(req)
     if not (lena or (visitor and o.get("visitor") == visitor)):
         raise HTTPException(403, "On the demo you can request the balance for orders you placed yourself.")
+    if o["status"] != "deposit_paid":
+        raise HTTPException(400, "The balance is asked for after the deposit is in, and only until it's paid.")
     if o.get("balance_requested") and time.time() - o["balance_requested"] < 3600:
         raise HTTPException(429, "A reminder already went out in the last hour.")
     sent = paypal.remind_invoice(o["invoice_id"], "Your hand-built cars are finished. Pay the balance and they ship the next day.")

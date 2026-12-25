@@ -13,18 +13,19 @@ import { studioAi } from './harness';
 
 // Spike: Lena's orders as one flat table (one row per car line), Studio's own agents on Nemotron through our server.
 type Order = { id: string; created: number; status: string; channel: string; ship_state: string;
-  lines?: { title: string; qty: number; unit_usd: number }[]; shipping_usd: number };
+  lines?: { title: string; qty: number; unit_usd: number }[]; shipping_usd: number; total_usd: number; counts: boolean };
 
 // the order's state in a few words, so the grid's narrow slot shows it whole
 const STATUS: Record<string, string> = { awaiting_approval: 'in PayPal', pending: 'in PayPal', deposit_paid: 'deposit in',
   refunded_out_of_stock: 'refunded', refund_due: 'refund due', payment_failed: 'failed' };
+const TZ = 'America/New_York';   // days on Lena's clock, like the chart next to the grid, wherever the studio is open
 
 function rows(orders: Order[]) {
-  return [...orders].sort((a, b) => b.created - a.created).flatMap((o) => (o.lines?.length ? o.lines : [{ title: (o as any).title || 'Made to order', qty: (o as any).qty || 1, unit_usd: (o as any).unit_usd || 0 }]).map((l) => ({
-    order: o.id, date: new Date(o.created * 1000).toISOString().slice(0, 10), status: STATUS[o.status] || o.status.replace(/_/g, ' '), order_at: o.created,
-    day: new Date(o.created * 1000).toLocaleDateString('en-US', { month: 'numeric', day: 'numeric' }),   // 12/24: 'Dec 24' was cut to 'Dec …' in the narrow slot
+  return [...orders].sort((a, b) => b.created - a.created).flatMap((o) => (o.lines?.length ? o.lines : [{ title: (o as any).title || 'Made to order', qty: (o as any).qty || 1, unit_usd: (o.total_usd - o.shipping_usd) / ((o as any).qty || 1) }]).map((l) => ({   // a build at the price quoted, discount and all
+    order: o.id, date: new Date(o.created * 1000).toLocaleDateString('sv-SE', { timeZone: TZ }), status: STATUS[o.status] || o.status.replace(/_/g, ' '), order_at: o.created,
+    day: new Date(o.created * 1000).toLocaleDateString('en-US', { month: 'numeric', day: 'numeric', timeZone: TZ }),   // 12/24: 'Dec 24' was cut to 'Dec …' in the narrow slot
     via: o.channel === 'mcp' ? 'MCP' : 'chat', state: o.ship_state,
-    car: l.title, colour: l.title.split(' ')[0], qty: l.qty, amount: Math.round(l.qty * l.unit_usd * 100) / 100,
+    car: l.title, colour: l.title.split(' ')[0], qty: o.counts ? l.qty : 0, amount: o.counts ? Math.round(l.qty * l.unit_usd * 100) / 100 : 0,   // cancelled or refunded adds nothing to a sum
     record: (o as any).sample ? 'SAMPLE' : 'live',
   })));
 }

@@ -89,7 +89,7 @@ export default function StuckWidget(props: any) {
         <thead><tr><th>Shopper asked</th><th>Agent said <span>(original reply)</span></th><th>Lesson</th><th>Later chats</th></tr></thead>
         <tbody>
           {data.taught.map((t) => {
-            const total = t.later.length;
+            const total = t.followed + t.missed;   // every later chat; the ticks show the last twelve
             return (
               <tr key={t.lesson}>
                 <td>{t.asked}</td>

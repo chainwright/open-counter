@@ -13,14 +13,18 @@
 // One period for every tab (Roma 14547): today, week, 2 weeks, month, quarter, year.
 window.OC = (() => {
   let days = 14;
-  const start = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime() / 1000 - (days - 1) * 86400; };
+  // Lena's day, wherever the page is open: the server counts her days in Columbus, so a reader in London sees the same ones
+  const tz = "America/New_York";
+  const shift = (ms) => Date.parse(new Date(ms).toLocaleString("sv-SE", { timeZone: tz }).replace(" ", "T") + "Z") - Math.floor(ms / 1000) * 1000;
+  const midnight = (ms) => { const u = Date.parse(new Date(ms).toLocaleDateString("sv-SE", { timeZone: tz }) + "T00:00:00Z"); return u - shift(u - shift(ms)); };
+  const start = () => midnight(midnight(Date.now()) + 432e5 - (days - 1) * 864e5) / 1000;
   const label = () => ({ 1: "today", 7: "in the last 7 days", 14: "in the last 2 weeks", 30: "in the last month", 90: "in the last quarter", 365: "in the last year" })[days];
   document.addEventListener("click", (e) => {
     const b = e.target.closest("#ovp [data-d]"); if (!b) return;
     days = +b.dataset.d; document.querySelectorAll("#ovp button").forEach((x) => x.classList.toggle("on", x === b));
     document.dispatchEvent(new Event("oc-period"));
   });
-  return { get days() { return days; }, start, label };
+  return { get days() { return days; }, start, label, tz, midnight };
 })();
 
 // Lena's phone: live order feed (SSE), "sold to an AI agent" moment, packing note, tracking, stock.
@@ -51,8 +55,8 @@ window.OC = (() => {
     const shown = orders.filter((o) => o.status !== "error" && o.created >= OC.start());
     document.getElementById("s-sold").textContent = shown.filter((o) => ["paid", "shipped"].includes(o.status) && o.channel !== "walk-in").length;
     document.getElementById("s-wait").textContent = shown.filter((o) => o.status === "awaiting_approval").length;
-    const today = new Date().toDateString();
-    const rev = shown.filter((o) => o.paid_at && new Date(o.paid_at * 1000).toDateString() === today).reduce((a, o) => a + o.total_usd, 0);
+    const today = OC.midnight(Date.now());
+    const rev = shown.filter((o) => o.paid_at && OC.midnight(o.paid_at * 1000) === today).reduce((a, o) => a + o.received_usd, 0);
     const sr = document.getElementById("s-rev"); if (sr) sr.textContent = "$" + rev.toFixed(0);
     if (!shown.length) return;
     feed.innerHTML = shown.map((o) => {
@@ -145,13 +149,13 @@ window.OC = (() => {
       <div class="rq ${esc(r.status)}"><span class="badge rqb">${r.status === "to_call" ? "CALL THEM" : "CALLED"}</span>
         <h3><a href="tel:${esc(r.contact.phone)}">${esc(r.contact.phone)}</a>${r.contact.name ? " · " + esc(r.contact.name) : ""}</h3>
         ${r.message ? `<div class="asked">"${esc(r.message)}"</div>` : ""}
-        <div class="m">via ${r.channel === "mcp" ? "AI agent (MCP)" : "AI agent"} · ${new Date(r.created * 1000).toLocaleString()}</div>
+        <div class="m">via ${r.channel === "mcp" ? "AI agent (MCP)" : "AI agent"} · ${new Date(r.created * 1000).toLocaleString([], { timeZone: OC.tz })}</div>
         ${r.status === "to_call" ? `<div class="acts"><a class="p btn" href="tel:${esc(r.contact.phone)}">Call</a><button data-rq="${esc(r.id)}" data-st="called">Done</button></div>` : ""}
       </div>`).join("")
       // emails the agent took because one of Lena's lessons told it to offer ("tell me when you ship to Canada")
       + (mails.length ? `<h2 class="rq-h">Email when it changes <span>${mails.length}</span></h2>` + mails.map((r) => `
       <div class="rq"><span class="badge rqb">EMAIL THEM</span><h3>${esc(r.contact.email)}</h3>
-        ${r.about ? `<div class="asked">"${esc(r.about)}"</div>` : ""}<div class="m">via AI agent · ${new Date(r.created * 1000).toLocaleString()}</div></div>`).join("") : "");
+        ${r.about ? `<div class="asked">"${esc(r.about)}"</div>` : ""}<div class="m">via AI agent · ${new Date(r.created * 1000).toLocaleString([], { timeZone: OC.tz })}</div></div>`).join("") : "");
   }
   box.addEventListener("click", async (e) => {
     const b = e.target.closest("[data-rq]"); if (!b) return;
@@ -165,12 +169,12 @@ window.OC = (() => {
 // Tabs, today's numbers, chats by day (each opens on its own), customers with the news list (Roma 14530).
 (() => {
   const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-  const day = (t) => { const d = new Date(t * 1000); d.setHours(0, 0, 0, 0); return d.getTime(); };
-  const today = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); };
-  const dayName = (ms) => { const n = Math.round((today() - ms) / 864e5); return n === 0 ? "Today" : n === 1 ? "Yesterday" : new Date(ms).toLocaleDateString([], { weekday: "long", month: "short", day: "numeric" }); };
-  const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const day = (t) => OC.midnight(t * 1000);
+  const today = () => OC.midnight(Date.now());
+  const dayName = (ms) => { const n = Math.round((today() - ms) / 864e5); return n === 0 ? "Today" : n === 1 ? "Yesterday" : new Date(ms).toLocaleDateString([], { weekday: "long", month: "short", day: "numeric", timeZone: OC.tz }); };
+  const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", timeZone: OC.tz });
   let chats = [], custs = [], orders = [], calls = [], filter = "all", lessons = [];
-  const lessonRow = (n) => `<div class="lesson ${n.active ? "" : "off"}"><p>${esc(n.note)}</p><span>${esc(new Date(n.at * 1000).toLocaleDateString([], { month: "short", day: "numeric" }))}${n.sample ? " · sample" : ""}
+  const lessonRow = (n) => `<div class="lesson ${n.active ? "" : "off"}"><p>${esc(n.note)}</p><span>${esc(new Date(n.at * 1000).toLocaleDateString([], { month: "short", day: "numeric", timeZone: OC.tz }))}${n.sample ? " · sample" : ""}
     · ${n.mine ? "yours (applies to your chats on this demo)" : "Lena's"} · ${n.active ? "the AI follows this" : "paused"}${n.mine ? ` <button data-lesson="${esc(n.id)}" data-on="${n.active ? 0 : 1}">${n.active ? "Pause" : "Turn on"}</button>` : ""}${n.chat ? ` <a href="#chats/${esc(n.chat)}">from chat</a>` : ""}</span></div>`;
   const lessonsFor = (cid) => lessons.filter((n) => n.chat === cid).map(lessonRow).join("");
 
@@ -243,11 +247,11 @@ window.OC = (() => {
   function renderToday() {
     const ovDays = OC.days;
     const t0 = OC.start();
-    const live = (o) => !["error", "cancelled", "refunded_out_of_stock"].includes(o.status);
+    const live = (o) => o.counts;   // the server's one rule for "is this an order?"
     document.querySelectorAll("#tab-today .pl").forEach((e) => (e.textContent = PL[ovDays]));
     document.getElementById("t-chats").textContent = chats.filter((c) => c.started >= t0).length;
     document.getElementById("t-orders").textContent = orders.filter((o) => o.created >= t0 && live(o)).length;
-    document.getElementById("t-rev").textContent = "$" + orders.filter((o) => (o.paid_at || 0) >= t0 && ["paid", "shipped", "deposit_paid"].includes(o.status)).reduce((a, o) => a + (o.invoice_id ? (o.paid_usd || 0) : o.total_usd), 0).toFixed(0);
+    document.getElementById("t-rev").textContent = "$" + orders.filter((o) => (o.paid_at || 0) >= t0).reduce((a, o) => a + o.received_usd, 0).toFixed(0);
     document.getElementById("t-calls").textContent = calls.filter((r) => r.status === "to_call").length;
     document.getElementById("t-subs").textContent = custs.filter((c) => c.marketing === true && (c.consent_at || 0) >= t0).length;
     document.getElementById("n-orders").textContent = orders.filter((o) => o.status === "paid").length || "";
@@ -260,8 +264,8 @@ window.OC = (() => {
     const cnt = buckets.map((x) => ({ ...x, c: chats.filter((c) => c.started * 1000 >= x.a && c.started * 1000 < x.b).length,
       o: orders.filter((o) => o.created * 1000 >= x.a && o.created * 1000 < x.b && live(o)).length }));
     const max = Math.max(1, ...cnt.map((x) => Math.max(x.c, x.o)));
-    const lab = (x) => unit === 1 ? new Date(x.a).toLocaleDateString([], n > 7 ? { day: "numeric" } : { weekday: "short" })
-      : unit === 7 ? new Date(x.a).toLocaleDateString([], { month: "short", day: "numeric" }) : new Date(x.a + 15 * 864e5).toLocaleDateString([], { month: "short" });
+    const lab = (x) => unit === 1 ? new Date(x.a).toLocaleDateString([], n > 7 ? { day: "numeric", timeZone: OC.tz } : { weekday: "short", timeZone: OC.tz })
+      : unit === 7 ? new Date(x.a).toLocaleDateString([], { month: "short", day: "numeric", timeZone: OC.tz }) : new Date(x.a + 15 * 864e5).toLocaleDateString([], { month: "short" });
     const w = document.getElementById("week");
     w.style.gridTemplateColumns = `repeat(${n}, minmax(0,1fr))`;
     w.innerHTML = cnt.map((x) => `<div class="wd"><div class="bars"><i class="bc" style="height:${(x.c / max) * 100}%"></i><i class="bo" style="height:${(x.o / max) * 100}%"></i></div>
@@ -326,7 +330,7 @@ window.OC = (() => {
       + d.heat.map((r, w) => `<span>${wd[w]}</span>` + r.map((v, h) => `<i title="${wd[w]} ${h}:00 · ${v} msg" style="opacity:${v ? 0.25 + 0.75 * (v / hm) : 0.06}"></i>`).join("")).join("");
     document.getElementById("quality").innerHTML = `<div><b>${d.chats}</b><span>chats</span></div><div><b>${d.conversion}%</b><span>of chats became an order</span></div>
       <div><b>${d.answered_pct}%</b><span>of messages answered without trouble</span></div>`;
-    document.getElementById("stuck").innerHTML = d.stuck.length ? d.stuck.map((x) => `<a class="row" href="#chats/${esc(x.chat)}"><b>${esc(new Date(x.at * 1000).toLocaleDateString([], { month: "short", day: "numeric" }))}</b><span>${esc(x.asked)}</span><i>${esc(x.why)}</i></a>`).join("")
+    document.getElementById("stuck").innerHTML = d.stuck.length ? d.stuck.map((x) => `<a class="row" href="#chats/${esc(x.chat)}"><b>${esc(new Date(x.at * 1000).toLocaleDateString([], { month: "short", day: "numeric", timeZone: OC.tz }))}</b><span>${esc(x.asked)}</span><i>${esc(x.why)}</i></a>`).join("")
       : `<p class="empty">Nothing to fix in this period: every message got a proper answer.</p>`;
   }
   document.addEventListener("oc-period", load);

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 
-PAID = {"paid", "shipped", "deposit_paid"}
+from .shop import received_usd
 
 STUCK = re.compile(r"couldn.?t finish|can.?t help|cannot help|unable to|don.?t know|not sure|couldn.?t reach|"
                    r"try again later|checkout (is|system is) (currently )?offline", re.I)
@@ -20,7 +20,7 @@ STUCK = re.compile(r"couldn.?t finish|can.?t help|cannot help|unable to|don.?t k
 SAFETY_STEP = "safety and age"
 
 
-def _deliberate(turn: dict) -> bool:
+def deliberate(turn: dict) -> bool:
     return any(SAFETY_STEP in s for s in turn.get("steps", []))
 
 
@@ -76,8 +76,7 @@ def agent_misses(conversations: list[dict], lessons: list[dict], orders: list[di
                     touched.add(c["id"])
         later.sort(key=lambda x: x["at"])
         all_touched |= touched
-        usd = sum(by_order[oid].get("total_usd", 0) for cid in touched for oid in chats[cid].get("orders", [])
-                  if oid in by_order and by_order[oid].get("status") in PAID)
+        usd = sum(received_usd(by_order[oid]) for cid in touched for oid in chats[cid].get("orders", []) if oid in by_order)
         taught.append({"lesson": n["id"], "note": n["note"], "active": n.get("active", True), "at": n.get("at", 0),
                        "chat": n.get("chat"), "asked": (st or {}).get("user", "")[:200],
                        "said": (st or {}).get("reply", "")[:240], "later": later[-12:],
@@ -90,7 +89,7 @@ def agent_misses(conversations: list[dict], lessons: list[dict], orders: list[di
         for t in c.get("turns", []):
             covered = any(matches(n["note"], t.get("user", "")) for n in lessons if n.get("active", True))
             if (t.get("at", 0) >= since and STUCK.search(t.get("reply", "")) and not covered
-                    and not _deliberate(t)):
+                    and not deliberate(t)):
                 open_.append({"chat": c["id"], "no": c.get("no"), "at": t["at"], "asked": t.get("user", "")[:200],
                               "said": t.get("reply", "")[:240]})
                 break   # one row per chat: the first place it got stuck
@@ -109,7 +108,6 @@ def agent_misses(conversations: list[dict], lessons: list[dict], orders: list[di
             kept.append(r)
         open_ = kept
     return {"taught": taught, "open": open_[:12],
-            "orders_usd": round(sum(by_order[oid].get("total_usd", 0) for cid in all_touched
-                                    for oid in chats[cid].get("orders", [])
-                                    if oid in by_order and by_order[oid].get("status") in PAID), 2),
+            "orders_usd": round(sum(received_usd(by_order[oid]) for cid in all_touched
+                                    for oid in chats[cid].get("orders", []) if oid in by_order), 2),
             "followed": sum(r["followed"] for r in taught), "missed": sum(r["missed"] for r in taught)}

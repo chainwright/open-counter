@@ -131,10 +131,10 @@ def facts(today: float | None = None) -> dict:
     listings = {l["id"]: l for l in shop.shop()["listings"]}
     out = {}
     for label, days in (("today", 1), ("last 7 days", 7), ("last 30 days", 30), ("last 90 days", 90)):
-        midnight = shop.local(now).replace(hour=0, minute=0, second=0, microsecond=0)   # Lena's day, not UTC
-        t0 = midnight.timestamp() - (days - 1) * 86400
-        os_ = [o for o in shop.orders() if o.get("created", 0) >= t0 and o.get("status") not in ("error", "cancelled")]
-        paid = [o for o in os_ if o.get("status") in ("paid", "shipped")]
+        t0 = shop.period_start(days, now)   # Lena's day, not UTC
+        os_ = [o for o in shop.orders() if o.get("created", 0) >= t0 and shop.counts(o)]
+        ok = {o["id"] for o in os_}
+        paid = [o for o in os_ if shop.received_usd(o)]
         by_model: dict[str, int] = {}
         for o in os_:
             if o.get("kind") == "commission":
@@ -144,11 +144,11 @@ def facts(today: float | None = None) -> dict:
                     t = listings.get(ln["listing_id"], {}).get("title", ln["listing_id"])
                     by_model[t] = by_model.get(t, 0) + ln["qty"]
         chats = [c for c in shop.conversations() if c.get("started", 0) >= t0]
-        out[label] = {"orders": len(os_), "paid_orders": len(paid), "paid_usd": round(sum(o["total_usd"] for o in paid), 2),
+        out[label] = {"orders": len(os_), "paid_orders": len(paid), "paid_usd": round(sum(shop.received_usd(o) for o in paid), 2),
                       "waiting_for_buyer": sum(1 for o in os_ if o["status"] == "awaiting_approval"),
                       "to_ship": sum(1 for o in os_ if o["status"] == "paid"),
                       "cars_by_model": dict(sorted(by_model.items(), key=lambda kv: -kv[1])),
-                      "chats": len(chats), "chats_with_order": sum(1 for c in chats if c.get("orders"))}
+                      "chats": len(chats), "chats_with_order": sum(1 for c in chats if ok & set(c.get("orders", [])))}
     cs = shop.customers()
     out["customers"] = {"total": len(cs), "want_news": sum(1 for c in cs if c.get("marketing") is True),
                         "said_no": sum(1 for c in cs if c.get("marketing") is False)}

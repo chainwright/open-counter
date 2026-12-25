@@ -3,8 +3,8 @@
 Everything here is marked "sample": True and shown with a SAMPLE tag; live chats and orders are added on top.
 It is laid down on an empty data folder or a new DATA_VERSION, and dated again from today whenever it is older than
 SAMPLE_MAX_AGE_S (on start and once an hour), with every live record kept.
-Totals over the 14 days: green 4, blue 3, orange 5, yellow 10, red 9 cars from stock, plus 12 made-to-order builds;
-about 40 chats, 5 of them today. Names, emails and phones are invented (example.com, 555 numbers).
+Totals over the 14 days: green 6, blue 3, orange 5, yellow 10, red 9 cars from stock, plus 12 made-to-order builds;
+about 40 chats. The orders say what their chats say (tests/test_screens_agree.py). Names, emails and phones are invented (example.com, 555 numbers).
 """
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import json
 import random
 import re
 import time
+from datetime import date
 
 from . import shop
 
@@ -83,6 +84,10 @@ def build(now: float | None = None):
                           "turns": [{"at": t + 50 * k, "user": u, "reply": r, "steps": s} for k, (u, r, s) in enumerate(turns)]}
 
         def order(o: dict, cust: dict | None, t: float, status: str):
+            # "shipped" only once its ship day has come: a build ordered yesterday is still on the bench
+            ships = date.fromisoformat(o["estimate"]["ships_on"].split()[-1])
+            if status == "shipped" and ships > shop.local(now).date():
+                status = "paid"
             o.update({"created": t, "status": status, "sample": True, "customer": cust,
                       "events": [["created", t]] + ([["paid", t + 900]] if status in ("paid", "shipped") else [])})
             if status in ("paid", "shipped"):
@@ -108,6 +113,8 @@ def build(now: float | None = None):
         rnd.shuffle(stock)
         kinds = ["stock"] * len(stock) + ["custom"] * len(CUSTOM) + ["question"] * (40 - len(stock) - len(CUSTOM))
         rnd.shuffle(kinds)
+        k = kinds.index("custom")   # one build is always from the last days, so the studio's week shows all three kinds
+        kinds[k], kinds[34] = kinds[34], kinds[k]
         si = ci = qi = 0
         for i, (d, kind) in enumerate(zip(days, kinds)):
             t = when(d)
@@ -116,7 +123,7 @@ def build(now: float | None = None):
                 lid, q = stock[si]; si += 1
                 cust = person(i)
                 item = listings[lid]
-                est = shop.delivery_estimate(cust["state"])
+                est = shop.delivery_estimate(cust["state"], today=shop.local(t).date())   # as it was on the day of the order
                 total = round(item["price_usd"] * q + rules["shipping_usd"], 2)
                 oid = f"OC-S{i:03d}{lid[-2:]}"
                 order({"id": oid, "listing_id": lid, "title": item["title"], "qty": q,
@@ -139,7 +146,7 @@ def build(now: float | None = None):
                 car, year, body, inside, q, extra = CUSTOM[ci]; ci += 1
                 cust = person(i + 7)
                 quote = shop.commission_quote([{"model": car, "year": year, "body_colour": body, "interior_colour": inside,
-                                                 "quantity": q}], cust["state"])
+                                                 "quantity": q}], cust["state"], today=shop.local(t).date())
                 oid = f"OC-M{i:03d}"
                 order({"id": oid, "kind": "commission", "listing_id": "", "title": shop.commission_title(quote),
                        "qty": q, "unit_usd": quote["unit_usd"], "discount_usd": quote["discount_usd"],
@@ -176,13 +183,21 @@ def build(now: float | None = None):
         ls1, ls2 = lessons[0]["note"], lessons[1]["note"]
         us_only = ("Lena ships inside the US only for now. Leave your email and she'll write to you when that changes.",
                    ["following Lena's lesson · " + ls1[:160]])
-        tpl = next((o for o in orders if o.get("status") == "paid" and o.get("kind") != "commission"), None)
 
-        def bought(t: float, oid: str, cust: dict) -> str | None:
-            if not tpl:
-                return None
-            order({k: v for k, v in tpl.items() if k not in ("events", "paid_at", "tracking", "customer")} |
-                  {"id": oid, "ship_state": cust["state"]}, cust, t, "paid")
+        def details(p: dict) -> str:
+            return (f"{p['full_name']}, {p['phone']}, {p['email']}, {p['address_line_1']}, {p['city']} {p['state']} "
+                    f"{p['postal_code']}")
+
+        def bought(t: float, oid: str, cust: dict) -> str:
+            """The one green fastback both of these chats ask for."""
+            item = listings["sg-014"]
+            order({"id": oid, "listing_id": "sg-014", "title": item["title"], "qty": 1,
+                   "lines": [{"listing_id": "sg-014", "title": item["title"], "qty": 1, "unit_usd": item["price_usd"]}],
+                   "unit_usd": item["price_usd"], "shipping_usd": rules["shipping_usd"],
+                   "total_usd": round(item["price_usd"] + rules["shipping_usd"], 2), "ship_state": cust["state"],
+                   "estimate": shop.delivery_estimate(cust["state"], today=shop.local(t).date()), "channel": "demo-shopper",
+                   "ship_to": {"name": cust["full_name"], "city": cust["city"], "state": cust["state"]},
+                   "asked_for": f"1 green fastback to {cust['city']}"}, cust, t, "paid")
             return oid
 
         t = now - 2.6 * 86400
@@ -191,8 +206,8 @@ def build(now: float | None = None):
         chat(t, [("Can you send one to London, UK?", *us_only)])
         t = now - 1.8 * 86400
         cust = person(41)
-        chat(t, [("Do you ship to Canada? If not, my brother lives in the US.", *us_only),
-                 (f"Then send it to him: {cust['full_name']}, {cust['city']} {cust['state']}", "Done, the PayPal button is below.",
+        chat(t, [("Do you ship the green fastback to Canada? If not, my brother lives in the US.", *us_only),
+                 (f"Then send it to him: {details(cust)}", "Done, the PayPal button is below.",
                   ["preparing PayPal checkout · waiting for your approval in PayPal"])],
              name=cust["full_name"], order_id=bought(t + 120, "OC-L001", cust))
         t = now - 1.4 * 86400
@@ -207,7 +222,7 @@ def build(now: float | None = None):
         chat(t, [("Can I return it if it arrives chipped?",
                   "Lena will answer that personally. Leave your phone number and she'll call you back today.",
                   ["following Lena's lesson · " + ls2[:160]]),
-                 (f"{cust['phone']}. And I'll take the green one to {cust['city']} {cust['state']}.",
+                 (f"And I'll take the green one. {details(cust)}",
                   "Thanks, Lena will call. The green one is in stock; the PayPal button is below.",
                   ["preparing PayPal checkout · waiting for your approval in PayPal"])],
              name=cust["full_name"], order_id=bought(t + 150, "OC-L002", cust))
@@ -234,10 +249,14 @@ def build(now: float | None = None):
         shop._save_json("counters.json", counters)
         # Some of this week's stock sales came from outside AI agents over MCP (the studio's "sold to an agent" strip):
         # the newest paid stock orders of the last 7 days, every other one, so both channels show in the week.
+        # An agent's order has no chat in the shop: its sample chat goes with it, and the two bought in the lessons'
+        # chats stay where the person typed them (25.12: six "outside AI" orders had been typed to Lena's own agent).
         week = sorted([o for o in orders if o.get("kind") != "commission" and o.get("status") in ("paid", "shipped")
-                       and o["created"] >= now - 7 * 86400], key=lambda o: o["created"])
-        for o in week[::2]:
+                       and o["created"] >= now - 7 * 86400 and not o["id"].startswith("OC-L")], key=lambda o: -o["created"])
+        for o in week[:8:2]:   # four, whatever the hour
             o["channel"] = "mcp"
+            for k in [k for k, x in convs.items() if o["id"] in x["orders"]]:
+                del convs[k]
         shop._save_orders(orders)
         shop._save_json("conversations.json", convs)
         shop._save_json("customers.json", custs)

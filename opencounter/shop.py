@@ -469,6 +469,38 @@ def orders() -> list[dict]:
     return json.loads(_path("orders.json").read_text())
 
 
+# One answer to "is this an order?" and "how much money came in?" for every screen: the back office, the studio, the
+# assistant. 25.12: they each kept their own list, so a replaced order was sold on one screen and gone on the next.
+FELL_THROUGH = {"error", "cancelled", "replaced", "refunded_out_of_stock", "refund_due", "refunded", "payment_failed", "reversed"}
+
+
+def counts(o: dict) -> bool:
+    """The order still stands: paid, shipped, a deposit in, or waiting for the buyer or for PayPal."""
+    return o.get("status") not in FELL_THROUGH
+
+
+def received_usd(o: dict) -> float:
+    """What the buyer has actually paid. An invoice knows the amount: a deposit is the deposit, not the whole price."""
+    if o.get("status") == "deposit_paid" or (o.get("status") in ("paid", "shipped") and o.get("paid_usd")):
+        return round(float(o.get("paid_usd") or 0), 2)
+    return round(float(o.get("total_usd") or 0), 2) if o.get("status") in ("paid", "shipped") else 0.0
+
+
+def period_start(days: int, at: float | None = None) -> float:
+    """Midnight on Lena's clock, days - 1 days back: "7 days" is today and the six before it, on every screen."""
+    d = local(at) if at else now()
+    return datetime.combine(d.date() - timedelta(days=max(1, int(days)) - 1), datetime.min.time(), SHOP_TZ).timestamp()
+
+
+def replace_older(order_id: str, mine) -> None:
+    """A changed cart: the chat's earlier stock orders that nobody has approved yet can't be paid any more. `mine` are
+    the ids of this chat's own orders; the shopper's words are never compared, two people can say the same thing."""
+    for oid in dict.fromkeys(mine):
+        o = order(oid)
+        if o and oid != order_id and o.get("kind") != "commission" and o["status"] == "awaiting_approval":
+            update_order(oid, status="replaced", replaced_by=order_id)
+
+
 def _save_orders(o: list[dict]):
     # sample history always stays; live orders keep the newest 2000 (a flood of demo checkouts can't push them out)
     keep = [x for x in o if x.get("sample")] + [x for x in o if not x.get("sample")][-MAX_ORDERS:]
@@ -632,6 +664,12 @@ def server_memos(cid: str, visitor: str = "") -> list[str]:
     if c and c.get("visitor") and c["visitor"] != visitor:
         return []
     return [t.get("memo", "") for t in (c or {}).get("turns", [])]
+
+
+def chat_orders(cid: str, visitor: str = "") -> list[str]:
+    """The orders this chat has made so far, for the browser it belongs to."""
+    c = _json("conversations.json", {}).get(re.sub(r"[^A-Za-z0-9_-]", "", cid or "")[:40])
+    return [] if not c or (c.get("visitor") and c["visitor"] != visitor) else list(c.get("orders", []))
 
 
 def conversations() -> list[dict]:
