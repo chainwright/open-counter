@@ -22,7 +22,7 @@ const STATUS: Record<string, string> = { awaiting_approval: 'in PayPal', pending
 function rows(orders: Order[]) {
   return [...orders].sort((a, b) => b.created - a.created).flatMap((o) => (o.lines?.length ? o.lines : [{ title: (o as any).title || 'Made to order', qty: (o as any).qty || 1, unit_usd: (o as any).unit_usd || 0 }]).map((l) => ({
     order: o.id, date: new Date(o.created * 1000).toISOString().slice(0, 10), status: STATUS[o.status] || o.status.replace(/_/g, ' '), order_at: o.created,
-    day: new Date(o.created * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+    day: new Date(o.created * 1000).toLocaleDateString('en-US', { month: 'numeric', day: 'numeric' }),   // 12/24: 'Dec 24' was cut to 'Dec …' in the narrow slot
     via: o.channel === 'mcp' ? 'MCP' : 'chat', state: o.ship_state,
     car: l.title, colour: l.title.split(' ')[0], qty: l.qty, amount: Math.round(l.qty * l.unit_usd * 100) / 100,
     record: (o as any).sample ? 'SAMPLE' : 'live',

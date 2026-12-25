@@ -204,7 +204,7 @@ the Toolkit with `--no-deps` (`requirements-paypal-toolkit.txt`): its core needs
 declared LangChain/CrewAI/OpenAI Agents extras would add about 500 packages we never import.
 
 ## What uses AI, and where
-- **Sales agent** (`opencounter/shopper.py`): NVIDIA Nemotron 3 Super on Nebius, native tool calls, answers in the
+- **Sales agent** (`opencounter/shopper.py`): NVIDIA Nemotron on Nebius (built and logged on Nemotron 3 Super; since 21 Dec the live demo runs Nemotron 3.5 Super VL), native tool calls, answers in the
   shopper's language, and reads Lena's lessons in every chat.
 - **AI budget.** One daily cap for the whole demo (`SHOPPER_DAILY_CAP_USD`, default $1.00/day), and inside it a share
   per browser (`SHOPPER_VISITOR_CAP_USD`, $0.15) and per network (`SHOPPER_IP_CAP_USD`, $0.30). The network is the
@@ -265,7 +265,7 @@ answers one question: *where did my agent get stuck, did my lesson fix it, and w
 flowchart LR
   L[Lead · Planning · Data · Page · Widget<br/>+ Lena's shop analyst] -->|AgLlmRequest| AD[studio/src/adapter.ts]
   AD -->|POST /api/studio/llm| SV[opencounter/studio_llm.py]
-  SV -->|chat completions + tools| N[NVIDIA Nemotron 3 Super on Nebius]
+  SV -->|chat completions + tools| N[NVIDIA Nemotron on Nebius]
   N --> SV -->|text + tool calls| AD -->|AG-UI events: TEXT_MESSAGE_* / TOOL_CALL_*| L
 ```
 `studio_llm.py` turns Studio's Responses-style items into chat messages (consecutive tool calls in one assistant
@@ -282,7 +282,7 @@ cd studio && npm ci && VITE_AG_STUDIO_LICENSE=... npm run dev   # :5199, /api pr
 ```
 The Dockerfile's first stage (`node:22-slim`) does the same build. The licence comes from the server's environment,
 `AG_STUDIO_LICENSE`, served at `/api/studio/config.js` (never in the repo or the bundle); without one Studio shows its
-watermark. The demo uses an AG Studio Pro + AI **trial licence that expires 16 Dec 2026, 00:00 UTC**.
+watermark. The demo uses an AG Studio Pro + AI **trial licence, extended to 22 Jan 2027**.
 
 **AI budget.** The studio's model turns share the demo's daily AI cap (`SHOPPER_DAILY_CAP_USD`, default $1.00) with
 the shop chat, inside their own pool (`STUDIO_DAILY_CAP_USD`, default half the day), so studio use can never switch
