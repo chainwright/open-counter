@@ -741,6 +741,18 @@ def _cleared(oc: str, capture_id: str) -> dict:
         return _captured(oc, capture_id or o.get("capture_id") or "", o.get("pending_ship") or {}, o.get("payer"))
 
 
+def _money_went_back(oc: str, status: str, **fields) -> None:
+    """Refunded in full, or taken back by the bank. A car that hasn't been shipped is still on the shelf."""
+    o = shop.order(oc)
+    if o["status"] == "paid" and o.get("kind") != "commission":
+        lines = o.get("lines") or [{"listing_id": o["listing_id"], "qty": o["qty"]}]
+        if o.get("kind") == "counter":
+            onboard.put_back(o["counter"], o["qty"], lines[0].get("listing_id") or "")
+        else:
+            shop.put_back_lines(lines)
+    _announce("refunded", shop.update_order(oc, status=status, unsure=None, **fields))
+
+
 def _payment_event(oc: str, kind: str, res: dict) -> None:
     """One of PayPal's messages about an order. They come late, twice and in any order, so each is held against what the
     order already is. Raises PayPalError when PayPal should send it again."""
@@ -756,13 +768,15 @@ def _payment_event(oc: str, kind: str, res: dict) -> None:
         elif kind == "PAYMENT.CAPTURE.DENIED" and o["status"] in (*OPEN, "pending"):
             _announce("refunded", shop.update_order(oc, status="payment_failed", unsure=None))
         elif kind == "PAYMENT.CAPTURE.REVERSED" and o["status"] not in ("refunded", "refunded_out_of_stock"):
-            _announce("refunded", shop.update_order(oc, status="reversed", unsure=None))
+            _money_went_back(oc, "reversed")
         elif kind == "PAYMENT.CAPTURE.REFUNDED" and o["status"] not in ("refunded_out_of_stock", "reversed"):
             # the whole amount, or a part of it ("five dollars back for the scratch"): the order stands then
             so_far = ((res.get("seller_payable_breakdown") or {}).get("total_refunded_amount") or res.get("amount") or {}).get("value")
             back = max(float(so_far or o["total_usd"]), float(o.get("refunded_usd") or 0))
-            whole = back >= o["total_usd"] - .005
-            _announce("refunded", shop.update_order(oc, refunded_usd=back, **({"status": "refunded", "unsure": None} if whole else {})))
+            if back >= o["total_usd"] - .005:
+                _money_went_back(oc, "refunded", refunded_usd=back)
+            else:
+                _announce("refunded", shop.update_order(oc, refunded_usd=back))
 
 
 def _dates_from(o: dict, state: str, paid: float) -> dict:

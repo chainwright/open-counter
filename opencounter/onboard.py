@@ -239,6 +239,19 @@ def take(slug: str, qty: int, item_id: str = "") -> bool:
         return True
 
 
+def put_back(slug: str, qty: int, item_id: str = "") -> None:
+    """Refunded before it was shipped: for sale again."""
+    with shop._lock:
+        all_ = _counters()
+        c = all_.get(slug)
+        l = item(c, item_id) if c else None
+        if l:
+            l["stock"] += qty
+            if c.get("listings") and c["listing"].get("id") == l["id"]:
+                c["listing"]["stock"] = l["stock"]
+            shop._save_json("counters.json", all_)
+
+
 def checkout(slug: str, qty: int, state: str, visitor: str = "", item_id: str = "", channel: str = "counter-page",
              asked_for: str = "") -> dict:
     """A buyer orders from a maker's counter: same rules as Lena's (stock, US state, PayPal approval by a person).

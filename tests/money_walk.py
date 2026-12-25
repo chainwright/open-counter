@@ -450,7 +450,8 @@ class Walk:
             took = [e for e in o["events"] if e[0] == "paid"]
             if len(took) > 1:
                 raise Wrong(f"paid twice: {at}")
-            if took and o.get("kind") != "commission":
+            home = st in ("refunded", "reversed") and not any(e[0] == "shipped" for e in o["events"])   # never left the bench
+            if took and o.get("kind") != "commission" and not home:
                 for ln in o["lines"]:
                     gone[ln["listing_id"]] += ln["qty"]
         for pid, o in self.on_paypal(lambda o: o["status"] == "APPROVED"):

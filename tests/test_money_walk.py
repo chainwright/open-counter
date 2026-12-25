@@ -75,9 +75,27 @@ def test_five_dollars_back_is_not_the_whole_order(w):
     assert shop.order(oc)["status"] == "refunded" and shop.received_usd(shop.order(oc)) == 0
 
 
+def test_a_car_refunded_before_it_was_shipped_is_for_sale_again(w):
+    (a, pa), (b, pb) = paid(w), paid(w)
+    assert shop.listing("sg-014")["stock"] == 1
+    w.call("POST", f"/api/maker/orders/{b}/tracking", lena=True, json={"tracking_number": "9400100000000000"})
+    for p in (pa, pb):
+        w.pp.give_back(w.pp.orders[p], None)
+        w.pp.mail += w.pp.mail[-1:]                                        # and PayPal says it twice
+    deliver(w)
+    assert shop.listing("sg-014")["stock"] == 2                             # the shipped one is gone, the other is on the bench
+
+
+def test_the_demo_never_puts_back_more_cars_than_lena_made(w, monkeypatch):
+    monkeypatch.setattr(shop, "DEMO", True)
+    made = shop.listing("sg-014")["stock"]
+    shop.put_back_lines([{"listing_id": "sg-014", "qty": 2}])
+    assert shop.listing("sg-014")["stock"] == made
+
+
 def test_a_payment_the_bank_took_back_is_not_paid_again_by_reloading_the_page(w):
     oc, pid = paid(w)
-    left = shop.listing("sg-014")["stock"]
+    left = shop.listing("sg-014")["stock"] + 1
     w.pp.tell("PAYMENT.CAPTURE.REVERSED", {"id": "REV", "custom_id": oc})
     deliver(w)
     w.call("GET", f"/paypal/return?oc={oc}&token={pid}")

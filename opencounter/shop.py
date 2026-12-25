@@ -610,6 +610,19 @@ def take_stock_lines(lines: list[dict]) -> bool:
         return True
 
 
+def put_back_lines(lines: list[dict]) -> None:
+    """The money went back before the cars were shipped: they are still on the bench, so they are for sale again."""
+    with _lock:
+        s = shop()
+        seeded = {x["id"]: x["stock"] for x in json.loads(SEED.read_text())["listings"]} if DEMO else {}
+        for ln in lines:
+            it = next((x for x in s["listings"] if x["id"] == ln["listing_id"]), None)
+            if it:   # the demo may have refilled a sold-out car meanwhile: never more than Lena made
+                it["stock"] = max(it["stock"], min(it["stock"] + ln["qty"], seeded.get(it["id"], 10**6)))
+                it.pop("sold_out_at", None)
+        save_shop(s)
+
+
 def take_stock(lid: str, qty: int) -> bool:
     """Decrement stock at capture time; False if it ran out in between (then the payment is refunded)."""
     with _lock:
