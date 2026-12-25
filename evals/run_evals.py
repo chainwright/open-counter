@@ -191,11 +191,12 @@ def run_case(name, turns, checks):
     shop.seed(force=True)
     for note in LESSONS:
         shop.add_coaching("", note)
-    h, log, t0, slow, steps = [], [], time.time(), 0.0, []
+    h, log, t0, slow, steps, made = [], [], time.time(), 0.0, [], []   # made: this chat's own orders, as the site keeps them
     for t in turns:
         h.append({"role": "user", "content": t})
         t1 = time.time()
-        r = shopper.run(h)
+        r = shopper.run(h, chat_orders=made)
+        made += [r["checkout"]["order_id"]] if r.get("checkout") else []
         slow = max(slow, time.time() - t1)
         h.append({"role": "assistant", "content": r["reply"], "memo": r["memo"]})
         steps += r["steps"]
