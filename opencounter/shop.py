@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -145,10 +146,27 @@ def shipping_policy() -> str:
             f"({days}); the tracking number comes by email when it ships. ships_on assumes payment today.")
 
 
+def _nth(year: int, month: int, weekday: int, n: int) -> date:
+    """The n-th such weekday of a month; n = -1 is the last one."""
+    if n > 0:
+        d = date(year, month, 1)
+        return d + timedelta(days=(weekday - d.weekday()) % 7 + 7 * (n - 1))
+    d = date(year + month // 12, month % 12 + 1, 1) - timedelta(days=1)
+    return d - timedelta(days=(d.weekday() - weekday) % 7)
+
+
+@lru_cache(maxsize=8)
+def usps_holidays(year: int) -> frozenset[date]:
+    """The days the post office doesn't pick up or deliver. One that falls on a Sunday is kept on Monday."""
+    fixed = [date(year, 1, 1), date(year, 6, 19), date(year, 7, 4), date(year, 11, 11), date(year, 12, 25)]
+    moving = [_nth(year, 1, 0, 3), _nth(year, 2, 0, 3), _nth(year, 5, 0, -1), _nth(year, 9, 0, 1), _nth(year, 10, 0, 2), _nth(year, 11, 3, 4)]
+    return frozenset([d + timedelta(days=1) if d.weekday() == 6 else d for d in fixed] + moving)
+
+
 def next_ship_day(today: date | None = None) -> date:
     s = shop()["rules"]
     d = (today or now().date()) + timedelta(days=s["handling_days"])
-    while d.strftime("%a") not in s["ship_days"]:
+    while d.strftime("%a") not in s["ship_days"] or d in usps_holidays(d.year):
         d += timedelta(days=1)
     return d
 
@@ -156,7 +174,7 @@ def next_ship_day(today: date | None = None) -> date:
 def _add_business_days(d: date, n: int) -> date:
     while n > 0:
         d += timedelta(days=1)
-        if d.weekday() < 5:
+        if d.weekday() < 5 and d not in usps_holidays(d.year):
             n -= 1
     return d
 
@@ -164,11 +182,47 @@ def _add_business_days(d: date, n: int) -> date:
 WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 
 
+_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+_MON = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+_DAY = r"\d{1,2}(?:st|nd|rd|th)?"
+_DATE = (rf"{_MON}\.?\s+{_DAY}(?:,?\s+20\d\d)?\b|{_DAY}\s+(?:of\s+)?{_MON}\b(?:,?\s+20\d\d)?|\d{{1,2}}/\d{{1,2}}(?:/(?:20)?\d\d)?\b|"
+         r"the\s+\d{1,2}(?:st|nd|rd|th)\b|christmas(?:\s+eve)?|xmas|new year'?s?(?:\s+(?:eve|day))?")
+
+
+def _written_day(v: str, today: date) -> date | None:
+    """'january 5', '5 jan', '1/5', 'the 5th', 'christmas' -> the next such day (today counts), or the year they wrote."""
+    def coming(month: int, day: int, year: int | None = None) -> date | None:
+        for y in ([year] if year else range(today.year, today.year + 5)):  # February 29 may be a few years off
+            try:
+                d = date(y, month, day)
+            except ValueError:
+                continue
+            if year or d >= today:
+                return d
+        return None
+    if re.search(r"christmas|xmas", v):
+        return coming(12, 24 if "eve" in v else 25)
+    if "new year" in v:
+        return coming(12, 31) if "eve" in v else coming(1, 1)
+    year = re.search(r"\b(20\d\d)\b", v)
+    year = int(year.group(1)) if year else None
+    if (mon := re.search(rf"\b{_MON}\b", v)) and (day := re.search(r"\b(\d{1,2})(?:st|nd|rd|th)?\b", v)):
+        return coming(_MONTHS.index(mon.group(0)[:3]) + 1, int(day.group(1)), year)
+    if m := re.fullmatch(r"(\d{1,2})/(\d{1,2})(?:/(\d{4}|\d\d))?", v):
+        y = int(m.group(3)) if m.group(3) else None
+        return coming(int(m.group(1)), int(m.group(2)), 2000 + y if y and y < 100 else y) if 1 <= int(m.group(1)) <= 12 else None
+    if m := re.fullmatch(r"(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)", v):
+        return next((d for i in range(62) if (d := today + timedelta(days=i)).day == int(m.group(1))), None)
+    return None
+
+
 def _need_by_date(need_by: str, today: date) -> date | None:
-    """'2026-10-30', 'Friday' or 'fri' -> a date (the next such weekday, today counts)."""
-    v = (need_by or "").strip().lower()
+    """'2026-10-30', 'January 5', '1/5', 'Friday' or 'fri' -> a date (the next such day, today counts)."""
+    v = (need_by or "").strip().lower().replace("\u2019", "'")
     if not v:
         return None
+    if not re.match(r"\d{4}-", v) and (d := _written_day(v, today)):
+        return d
     nxt = v.startswith("next ")
     v = v[5:] if nxt else v
     try:
@@ -184,11 +238,16 @@ def _need_by_date(need_by: str, today: date) -> date | None:
 
 DEADLINE = re.compile(r"\b(?:by|before|until|для|к|до)\s+((?:next|следующ\w*)\s+)?(monday|tuesday|wednesday|thursday|friday|"
                       r"saturday|sunday|mon|tue|wed|thu|fri|sat|sun|\d{4}-\d{2}-\d{2})\b", re.I)
+# a written date wins over the weekday in front of it: "by Friday, January 8" is the 8th, not this Friday
+WRITTEN = re.compile(rf"\b(?:by|before|until|for)\s+(?:{'|'.join(WEEKDAYS)}|mon|tue|wed|thu|fri|sat|sun)?,?\s*({_DATE})", re.I)
 
 
 def deadline_in(text: str) -> str:
     """'... Denver, by next Friday' -> 'next friday' (what the shopper said, so the verdict is computed in code)."""
-    m = list(DEADLINE.finditer(text or ""))
+    text = (text or "").replace("\u2019", "'")
+    m, w = list(DEADLINE.finditer(text)), list(WRITTEN.finditer(text))
+    if w and (not m or w[-1].start() >= m[-1].start()):
+        return re.sub(r"\s+", " ", w[-1].group(1)).lower()
     if not m:
         return ""
     return (("next " if m[-1].group(1) else "") + m[-1].group(2)).lower()
@@ -212,6 +271,8 @@ def delivery_estimate(state: str, today: date | None = None, need_by: str = "") 
         out["need_by"] = day(nb)
         out["need_by_verdict"] = ("on time" if late <= nb else "possible, not certain" if early <= nb
                                   else "too late")
+    elif (need_by or "").strip():
+        out["need_by_note"] = f"'{need_by.strip()[:40]}' isn't a day this can check. Ask for the date; don't say if it will make it."
     return out
 
 
