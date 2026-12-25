@@ -1425,6 +1425,30 @@ def bad_qty(text: str) -> str:
     return m.group("q") if m else ""
 
 
+def _no_second_news_question(reply: str) -> str:
+    """The question about news is asked once. Its "(yes / no)" goes with it (live check 25.12: it stayed alone)."""
+    kept = " ".join(x for x in re.split(r"(?<=[.!?])\s+", reply)
+                    if not re.search(r"(news|email|e-mail|почт|рассыл).{0,40}(\?|new models|offers|новы|акци)", x, re.I))
+    return re.sub(r"\s*\((?:yes\s*/\s*no|да\s*/\s*нет)\)", "", kept).strip() or reply
+
+
+STOCK_LIMIT = re.compile(r"\b(only|just|all|last)\b[^.!?]*\b(in stock|left|available|on the shelf)\b"
+                         r"|\b(только|всего|последн\w*)\b[^.!?]*(в наличии|остал|на полке)", re.I)
+
+
+def _true_stock(reply: str, checkout: dict | None, ru: bool) -> str:
+    """With a receipt on the screen, "only 2, that's all that's in stock" may stand only if it is true. The model said
+    it of a car with three on the shelf, because two were asked for (live check 25.12)."""
+    o = shop.order((checkout or {}).get("order_id") or "")
+    if not o or o.get("kind") == "commission" or not STOCK_LIMIT.search(reply):
+        return reply
+    if any((shop.listing(ln["listing_id"]) or {}).get("stock", 0) <= ln["qty"] for ln in o.get("lines") or []):
+        return reply
+    rest = " ".join(x for x in re.split(r"(?<=[.!?])\s+", reply) if not STOCK_LIMIT.search(x))
+    what = " + ".join(f"{ln['qty']} × {ln['title']}" for ln in o["lines"])
+    return (("Готово: " if ru else "Done: ") + what + ". " + rest).strip()
+
+
 def run(messages: list[dict], visitor: str = "", who=(), chat_orders=()) -> dict:
     """messages: the visible conversation [{role: user|assistant, content}]. chat_orders: ids of the orders this chat
     has made. Returns the reply, the tool steps, and a checkout (if one was created)."""
@@ -1921,8 +1945,8 @@ def run(messages: list[dict], visitor: str = "", who=(), chat_orders=()) -> dict
     asked_before = any(NEWS_Q in m.get("content", "") or NEWS_Q_RU in m.get("content", "") for m in messages
                        if m["role"] == "assistant")
     if asked_before:   # the shop already asked; a model-written repeat of the question is dropped
-        reply = " ".join(x for x in re.split(r"(?<=[.!?])\s+", reply)
-                         if not re.search(r"(news|email|e-mail|почт|рассыл).{0,40}(\?|new models|offers|новы|акци)", x, re.I)) or reply
+        reply = _no_second_news_question(reply)
+    reply = _true_stock(reply, checkout, bool(re.search(r"[а-яё]", lang_text, re.I)))
     if checkout and checkout.get("ship_to") and not asked_before:
         reply = reply.strip() + "\n\n" + (NEWS_Q_RU if re.search(r"[а-яё]", lang_text, re.I) else NEWS_Q)
     if not reply.strip():

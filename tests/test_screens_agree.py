@@ -276,3 +276,23 @@ def test_the_sample_week_shows_all_three_kinds_of_sale_at_any_hour():
         sample.build(time.time() - h * 3600)
         w = web.maker_agent_sales(14)
         assert w["via_mcp"] == 4 and w["her_chat"] >= 3 and w["made_to_order"] >= 1, (h, w)
+
+
+# ---- the words and the shelf ----
+SAID = ("I can only sell you 2 of the Green American Fastback, 1968 — that's all that's in stock. The total is $124.50 "
+        "including shipping. Approve it in PayPal when you're ready — nothing is charged until you do.")
+
+
+def test_the_agent_does_not_say_two_is_all_there_is_when_there_are_three():
+    out = counter.start_checkout("sg-014", 2, "CO", "two green ones")
+    said = shopper._true_stock(SAID, out, False)
+    assert "all that" not in said and said.startswith("Done: 2 × Green American Fastback, 1968.") and "$124.50" in said
+    shop.take_stock("sg-014", 1)                                            # now two really is all there is
+    assert shopper._true_stock(SAID, out, False) == SAID
+    plain = "Your order is ready. Nothing is charged until you approve."
+    assert shopper._true_stock(plain, out, False) == plain and shopper._true_stock(SAID, None, False) == SAID
+
+
+def test_a_dropped_question_takes_its_yes_no_with_it():
+    q = "The total is $124.50. Would you like Lena to email you when new models come out? (yes / no)"
+    assert shopper._no_second_news_question(q) == "The total is $124.50."
