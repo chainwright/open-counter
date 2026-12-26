@@ -4,7 +4,9 @@ Everything an agent is told comes from here. If a fact is not in the listing or 
 "ask the maker", never a guess."""
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 import os
 import re
 import threading
@@ -65,34 +67,99 @@ def _path(name: str) -> Path:
     return DATA / name
 
 
+# ---- a disk that is full or won't be written ----
+# A file is written whole or not at all: a full disk used to leave shop.json empty, and the shop shut. When a write
+# fails, what is already true (a payment is in, a car is sold) is kept in memory, shown everywhere, and written as soon as
+# the disk takes it. Something new (an order, a call-back, a counter) is refused instead: nobody is promised what a
+# restart would forget. While anything is unwritten, PayPal's messages are answered "again, please" (web.webhook).
+log = logging.getLogger("opencounter.shop")
+_held: dict[str, str] = {}      # path -> the text that is waiting for the disk
+
+
+class NotWritten(ValueError):
+    """Said to the person or agent as it is, like any other reason an order can't be made."""
+    code = 503
+
+    def __init__(self):
+        super().__init__("The shop can't save anything right now, so this wasn't done and nothing was charged. "
+                         "Try again in a few minutes.")
+
+
+def _write(p: Path, text: str) -> None:
+    tmp = p.with_name(p.name + ".tmp")
+    try:
+        tmp.write_text(text)
+        tmp.replace(p)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _catch_up() -> None:
+    for path in list(_held):
+        try:
+            _write(Path(path), _held[path])
+        except OSError:
+            return
+        del _held[path]
+
+
+def behind() -> bool:
+    """Is anything true that the disk doesn't know yet?"""
+    with _lock:
+        _catch_up()
+        return any(path.startswith(str(DATA)) for path in _held)
+
+
+def _save(name: str, text: str, new: bool = False) -> None:
+    """new: somebody is about to be promised something, so it is written now or refused (NotWritten)."""
+    with _lock:
+        _catch_up()
+        p = _path(name)
+        try:
+            _write(p, text)
+            _held.pop(str(p), None)
+        except OSError as e:
+            log.warning("%s not written: %s", name, type(e).__name__)
+            if new:
+                raise NotWritten() from e
+            _held[str(p)] = text
+
+
+def _load(name: str) -> str | None:
+    with _lock:
+        _catch_up()
+        p = _path(name)
+        return _held.get(str(p)) or (p.read_text() if p.exists() else None)
+
+
 _seed_checked: set[str] = set()
 
 
 def seed(force: bool = False):
     with _lock:
-        p = _path("shop.json")
-        if force or not p.exists():
-            p.write_text(SEED.read_text())
+        if force or _load("shop.json") is None:
+            _save("shop.json", SEED.read_text())
         elif str(DATA) not in _seed_checked:
             _seed_checked.add(str(DATA))
             # The seed changed (e.g. the shelf went from 30 of each to Lena's real 1-3): the shop file on the data disk
             # follows it, without touching orders, chats or customers. Catalog ids already registered are kept.
-            new, old = json.loads(SEED.read_text()), json.loads(p.read_text())
+            new, old = json.loads(SEED.read_text()), json.loads(_load("shop.json"))
             if old.get("version") != new.get("version"):
                 ids = {x["id"]: x.get("paypal_catalog_product") for x in old.get("listings", [])}
                 for x in new["listings"]:
                     if ids.get(x["id"]):
                         x["paypal_catalog_product"] = ids[x["id"]]
-                p.write_text(json.dumps(new, indent=2, ensure_ascii=False))
-        o = _path("orders.json")
-        if force or not o.exists():
-            o.write_text("[]")
+                _save("shop.json", json.dumps(new, indent=2, ensure_ascii=False))
+        if force or _load("orders.json") is None:
+            _save("orders.json", "[]")
 
 
 def shop() -> dict:
     seed()
     with _lock:
-        s = json.loads(_path("shop.json").read_text())
+        s = json.loads(_load("shop.json"))
         if DEMO and _demo_restock(s):
             save_shop(s)
         return s
@@ -113,7 +180,7 @@ def _demo_restock(s: dict, now: float | None = None) -> bool:
 
 def save_shop(s: dict):
     with _lock:
-        _path("shop.json").write_text(json.dumps(s, indent=2, ensure_ascii=False))
+        _save("shop.json", json.dumps(s, indent=2, ensure_ascii=False))
 
 
 def listing(lid: str) -> dict | None:
@@ -425,19 +492,14 @@ def new_commission_order(lines: list[dict], state: str, name: str, phone: str, a
     with _lock:
         all_ = orders()
         all_.append(o)
-        _save_orders(all_)
+        _save_orders(all_, new=True)
     remember_customer(o.get("customer"), o["id"])
     return o
 
 
-def _requests_path() -> Path:
-    return _path("requests.json")
-
-
 def requests_() -> list[dict]:
     seed()
-    p = _requests_path()
-    return json.loads(p.read_text()) if p.exists() else []
+    return _json("requests.json", [])
 
 
 def new_callback(phone: str, name: str, message: str, asked_for: str, channel: str) -> dict:
@@ -450,7 +512,7 @@ def new_callback(phone: str, name: str, message: str, asked_for: str, channel: s
     with _lock:
         all_ = requests_()
         all_.append(rq)
-        _requests_path().write_text(json.dumps(all_[-MAX_ORDERS:], indent=2, ensure_ascii=False))
+        _save_json("requests.json", all_[-MAX_ORDERS:], new=True)
     return rq
 
 
@@ -459,14 +521,14 @@ def update_request(rid: str, **fields) -> dict:
         all_ = requests_()
         r = next(x for x in all_ if x["id"] == rid)
         r.update(fields)
-        _requests_path().write_text(json.dumps(all_, indent=2, ensure_ascii=False))
+        _save_json("requests.json", all_)
         return r
 
 
 # ---- orders ----
 def orders() -> list[dict]:
     seed()
-    return json.loads(_path("orders.json").read_text())
+    return json.loads(_load("orders.json"))
 
 
 # One answer to "is this an order?" and "how much money came in?" for every screen: the back office, the studio, the
@@ -504,10 +566,10 @@ def replace_older(order_id: str, mine) -> None:
             update_order(oid, status="replaced", replaced_by=order_id)
 
 
-def _save_orders(o: list[dict]):
+def _save_orders(o: list[dict], new: bool = False):
     # sample history always stays; live orders keep the newest 2000 (a flood of demo checkouts can't push them out)
     keep = [x for x in o if x.get("sample")] + [x for x in o if not x.get("sample")][-MAX_ORDERS:]
-    _save_json("orders.json", keep)
+    _save_json("orders.json", keep, new)
 
 
 def new_order(lid: str, qty: int, state: str, asked_for: str, channel: str,
@@ -567,19 +629,19 @@ def _store_order(s, lines, est, cust, items_usd, state, asked_for, channel) -> d
     with _lock:
         all_ = orders()
         all_.append(o)
-        _save_orders(all_)
+        _save_orders(all_, new=True)
     remember_customer(o.get("customer"), o["id"])
     return o
 
 
-def update_order(oid: str, **fields) -> dict:
+def update_order(oid: str, new: bool = False, **fields) -> dict:
     with _lock:
         all_ = orders()
         o = next(x for x in all_ if x["id"] == oid)
         if "status" in fields and fields["status"] != o["status"]:
             o["events"].append([fields["status"], time.time()])
         o.update(fields)
-        _save_orders(all_)
+        _save_orders(all_, new)
         return o
 
 
@@ -640,15 +702,12 @@ def take_stock(lid: str, qty: int) -> bool:
 # ---- conversations and customers (Roma 14526: keep chats, let Lena read them, build a customer list) ----
 
 def _json(name: str, default):
-    p = _path(name)
-    return json.loads(p.read_text()) if p.exists() else default
+    text = _load(name)
+    return default if text is None else json.loads(text)
 
 
-def _save_json(name: str, data):
-    p = _path(name)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=1))
-    tmp.replace(p)
+def _save_json(name: str, data, new: bool = False):
+    _save(name, json.dumps(data, indent=1), new)
 
 
 def log_turn(cid: str, user_text: str, reply: str, steps: list[dict], order_id: str | None, channel: str = "demo-shopper",
@@ -723,7 +782,7 @@ def set_marketing(email: str, agrees: bool, said: str) -> dict:
         if key not in all_:
             raise ValueError("No customer with that email yet; this is asked after an order.")
         all_[key].update({"marketing": bool(agrees), "consent_at": time.time(), "consent_said": said[:300]})
-        _save_json("customers.json", all_)
+        _save_json("customers.json", all_, new=bool(agrees))   # a no is kept even when it can't be written yet
         return all_[key]
 
 
@@ -748,7 +807,7 @@ def add_coaching(chat_id: str, note: str, sample: bool = False, visitor: str = "
              "note": note[:400], "active": True, "sample": sample, "visitor": visitor or ""}
         all_.append(n)
         glob = [x for x in all_ if not x.get("visitor")]
-        _save_json("coaching.json", glob[-40:] + [x for x in all_ if x.get("visitor")][-400:])
+        _save_json("coaching.json", glob[-40:] + [x for x in all_ if x.get("visitor")][-400:], new=True)
         return n
 
 
@@ -844,7 +903,7 @@ def new_notify(email: str, about: str, said: str, asked_for: str, channel: str) 
     with _lock:
         all_ = requests_()
         all_.append(rq)
-        _requests_path().write_text(json.dumps(all_[-MAX_ORDERS:], indent=2, ensure_ascii=False))
+        _save_json("requests.json", all_[-MAX_ORDERS:], new=True)
     return rq
 
 

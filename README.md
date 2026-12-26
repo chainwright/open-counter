@@ -237,6 +237,9 @@ declared LangChain/CrewAI/OpenAI Agents extras would add about 500 packages we n
   and Lena press things at random while the network drops answers and PayPal's messages come late, twice and out of order.
   At every step nobody may see a crash or read "nothing was charged" when it was; at the end every order's money, status,
   shelf and count must equal PayPal's own books. `python -m tests.money_walk 1 200` runs 200 such days.
+- **When the disk is full.** A file is written whole or not at all. The shop refuses a new order it can't save, marks an order
+  before it takes the money, and finishes from memory what is already paid, writing it down when the disk is back; until then it
+  asks PayPal to repeat its messages, so a restart loses no payment. `python -m tests.money_walk 1 200 restarts` runs such days.
 - **Lena's assistant** (`opencounter/assistant.py`): the same model without tools: it reviews chats against the shop's
   facts and proposes lessons (streamed into the studio's cell), and answers questions from a facts object computed in
   code.

@@ -8,6 +8,7 @@ is also registered in PayPal's Catalog Products API, and the counter gets the sa
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import os
@@ -63,6 +64,15 @@ def draft(image_b64: str, note: str, who=()) -> dict:
     return {"listing": listing, "seconds": round(time.time() - t0, 1), "model": VISION}
 
 
+def _save_photo(im, p) -> None:
+    try:
+        im.save(p, "JPEG", quality=86)
+    except OSError:   # half a photo is no photo
+        with contextlib.suppress(OSError):
+            p.unlink(missing_ok=True)
+        raise shop.NotWritten() from None
+
+
 def publish(listing: dict, price_usd: float, stock: int, ships_from: str, maker: str, shop_name: str,
             image_b64: str, visitor: str = "", paypal_email: str = "") -> dict:
     """Open the counter: save it, register the product with PayPal, and return the agent-readable URLs.
@@ -84,7 +94,7 @@ def publish(listing: dict, price_usd: float, stock: int, ships_from: str, maker:
     im.thumbnail((1200, 1200))
     pdir = shop._path("counters")
     pdir.mkdir(exist_ok=True)
-    im.save(pdir / f"{slug}.jpg", "JPEG", quality=86)
+    _save_photo(im, pdir / f"{slug}.jpg")
     product_id = None
     if paypal.configured():
         try:
@@ -106,7 +116,7 @@ def publish(listing: dict, price_usd: float, stock: int, ships_from: str, maker:
         if len(all_) > MAX_COUNTERS:   # a public demo: keep the newest
             for k in sorted(all_, key=lambda k: all_[k]["created"])[:len(all_) - MAX_COUNTERS]:
                 del all_[k]
-        shop._save_json("counters.json", all_)
+        shop._save_json("counters.json", all_, new=True)
     return c
 
 
@@ -192,7 +202,7 @@ def publish_many(rows: list, ships_from: str, maker: str, shop_name: str, image_
         im.thumbnail((1200, 1200))
         pdir = shop._path("counters")
         pdir.mkdir(exist_ok=True)
-        im.save(pdir / f"{slug}.jpg", "JPEG", quality=86)
+        _save_photo(im, pdir / f"{slug}.jpg")
         has_photo = True
     listings = []
     for n, x in enumerate(clean, 1):
@@ -215,7 +225,7 @@ def publish_many(rows: list, ships_from: str, maker: str, shop_name: str, image_
         if len(all_) > MAX_COUNTERS:   # a public demo: keep the newest
             for k in sorted(all_, key=lambda k: all_[k]["created"])[:len(all_) - MAX_COUNTERS]:
                 del all_[k]
-        shop._save_json("counters.json", all_)
+        shop._save_json("counters.json", all_, new=True)
     return c
 
 
@@ -283,7 +293,7 @@ def checkout(slug: str, qty: int, state: str, visitor: str = "", item_id: str = 
     with shop._lock:
         all_ = shop.orders()
         all_.append(o)
-        shop._save_orders(all_)
+        shop._save_orders(all_, new=True)
     s = {"name": c["name"]}
     to = payee(c)
     args = dict(order_id=o["id"], shop=s, listing={"id": l["id"], "title": l["title"], "price_usd": l["price_usd"]},

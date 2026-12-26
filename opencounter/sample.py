@@ -373,7 +373,7 @@ def purge_test_data() -> dict:
         keep_r = [r for r in reqs if not any(s and s in (r.get("asked_for") or "") for s in said)]
         if len(keep_r) != len(reqs):
             gone["requests"] = [r["id"] for r in reqs if r not in keep_r]
-            shop._requests_path().write_text(json.dumps(keep_r, indent=2, ensure_ascii=False))
+            shop._save_json("requests.json", keep_r)
     return gone
 
 
@@ -383,10 +383,9 @@ def refresh(now: float | None = None, max_age: float = SAMPLE_MAX_AGE_S) -> bool
     if not shop.DEMO:
         return False
     now = now or time.time()
-    af = shop._path("sample_anchor")
     try:
-        at = float(af.read_text())
-    except (OSError, ValueError):
+        at = float(shop._load("sample_anchor") or 0)
+    except ValueError:
         at = 0.0
     if now - at < max_age:
         return False
@@ -423,7 +422,7 @@ def refresh(now: float | None = None, max_age: float = SAMPLE_MAX_AGE_S) -> bool
                 l["paypal_catalog_product"] = old_ids.get(l["id"]) or l.get("paypal_catalog_product")
         counters.update(live_counters)
         shop._save_json("counters.json", counters)
-        af.write_text(str(now))
+        shop._save("sample_anchor", str(now))
     return True
 
 
@@ -443,8 +442,8 @@ def ensure():
         shutil.rmtree(shop._path("counters"), ignore_errors=True)
         shop.seed(force=True)
         build()
-        shop._path("sample_anchor").write_text(str(time.time()))
-        vf.write_text(DATA_VERSION)
+        shop._save("sample_anchor", str(time.time()))
+        shop._save("data_version", DATA_VERSION)
     else:
         refresh()
     ensure_range_counter()   # a disk laid down before the whole-range sample existed gets it without a wipe

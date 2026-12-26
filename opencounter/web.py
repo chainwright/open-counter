@@ -321,7 +321,7 @@ async def open_publish(req: Request):
                                     str(b.get("shop_name") or ""), str(b.get("image") or ""), _who(req)[0],
                                     str(b.get("paypal_email") or ""))
     except (ValueError, TypeError) as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(getattr(e, "code", 400), str(e))
     return {"slug": c["slug"], "page": f"{counter.PUBLIC_URL}/c/{c['slug']}", "json": f"{counter.PUBLIC_URL}/c/{c['slug']}.json",
             "paypal_catalog_product": c["listing"].get("paypal_catalog_product"), "payment_goes_to": onboard.paid_to(c)}
 
@@ -335,7 +335,7 @@ async def counter_checkout(slug: str, req: Request):
         out = await asyncio.to_thread(onboard.checkout, slug, b.get("quantity", 1), str(b.get("us_state") or ""),
                                       _who(req)[0], str(b.get("item_id") or "")[:60])
     except (ValueError, TypeError) as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(getattr(e, "code", 400), str(e))
     except paypal.PayPalError:
         raise HTTPException(502, "PayPal could not create the order; nothing was charged.")
     _announce("awaiting_approval", shop.order(out["order_id"]))
@@ -670,6 +670,10 @@ def _settle(oc: str) -> dict:
         o = shop.order(oc)
         if o["status"] not in OPEN or not o.get("paypal_order_id"):
             return o   # settled, on its way, taken back, or replaced by a newer order from the same chat: never captured
+        # Written down before the money moves: a server that stops halfway finds the order marked and asks PayPal. If even
+        # this can't be written, no money is taken now (shop.NotWritten); PayPal's message brings us back to it.
+        if not o.get("unsure"):   # marked already: the money may even be in, so go on and ask
+            shop.update_order(oc, new=True, unsure=time.time())
         try:
             cap = paypal.capture(o["paypal_order_id"], oc, **({"declines": o["declines"]} if o.get("declines") else {}))
         except paypal.PayPalError as e:
@@ -699,6 +703,8 @@ def _try(oc: str) -> tuple[dict, str]:
     with _settling:
         try:
             return _settle(oc), ""
+        except shop.NotWritten:
+            return shop.order(oc), "unsaved"
         except paypal.PayPalError as e:
             if e.unsure:
                 return shop.update_order(oc, status="awaiting_approval", unsure=time.time()), "silent"
@@ -712,6 +718,8 @@ def _try(oc: str) -> tuple[dict, str]:
 NO_PAYMENT = {   # why -> title, words, HTTP status
     "silent": ("PayPal is slow to answer", "We don't know yet if the payment went through. Please don't pay again: your order is kept, "
                "and its receipt page shows the payment as soon as PayPal confirms it.", 503),
+    "unsaved": ("The shop can't take your payment this minute", "Nothing was charged. PayPal has your approval, so please don't order "
+                "again: we finish it as soon as the shop can save it, and your receipt page shows it.", 503),
     "not_approved": ("Not approved in PayPal yet", "Nothing was charged. Use the PayPal button on your receipt and approve the order there.", 409),
     "maker": ("PayPal couldn't pay this maker", "PayPal refused the maker's account, so the payment wasn't taken. Nothing was charged.", 502),
     "refused": ("PayPal couldn't finish the payment", "Nothing was charged. Go back and try again in a minute, or choose another way to "
@@ -761,7 +769,7 @@ def _payment_event(oc: str, kind: str, res: dict) -> None:
         o = shop.order(oc)
         if kind == "CHECKOUT.ORDER.APPROVED" and o["status"] in OPEN:
             # approved in PayPal but the buyer never came back to the site: finish it here
-            if _try(oc)[1] == "silent":
+            if _try(oc)[1] in ("silent", "unsaved"):
                 raise paypal.PayPalError(0, "ask me again")
         elif kind == "PAYMENT.CAPTURE.COMPLETED":
             _cleared(oc, str(res.get("id") or ""))
@@ -886,7 +894,7 @@ async def paypal_approved(req: Request):
     o, why = await asyncio.to_thread(_try, oc)
     if why:
         title, words, code = NO_PAYMENT[why]
-        return JSONResponse({"error": f"{title}. {words}", "status": o["status"], "paid": False, "again": why != "silent",
+        return JSONResponse({"error": f"{title}. {words}", "status": o["status"], "paid": False, "again": why not in ("silent", "unsaved"),
                              "thanks": f"/thanks/{oc}"}, code)
     paid = o["status"] in ("paid", "shipped")
     return {"status": o["status"], "paid": paid, "thanks": f"/thanks/{oc}",
@@ -1069,15 +1077,19 @@ async def webhook(req: Request):
         return JSONResponse({"ok": False}, 400)
     res = event.get("resource", {})
     kind = event.get("event_type", "")
+    again = JSONResponse({"ok": False, "again": True}, 503)   # PayPal sends it again for three days
     if kind.startswith("INVOICING."):
         inv = res.get("invoice") or res
         oc = (inv.get("detail") or {}).get("invoice_number")
-        if oc and shop.order(oc) and shop.order(oc).get("invoice_id"):
+        o = shop.order(oc) if oc else None
+        if o and not o.get("invoice_id") and o.get("kind") == "commission" and not o.get("paypal_order_id") and inv.get("id"):
+            o = shop.update_order(oc, invoice_id=inv["id"], payment="invoice")   # it was sent, and we stopped before noting it
+        if o and o.get("invoice_id"):
             try:
                 await asyncio.to_thread(_sync_invoice, oc)
             except paypal.PayPalError:
-                return JSONResponse({"ok": False, "again": True}, 503)
-        return {"ok": True}
+                return again
+        return again if shop.behind() else {"ok": True}
     oc = res.get("custom_id") or (res.get("purchase_units") or [{}])[0].get("custom_id")
     o = shop.order(oc) if oc else None
     if not o:
@@ -1085,8 +1097,8 @@ async def webhook(req: Request):
     try:
         await asyncio.to_thread(_payment_event, oc, kind, res)
     except paypal.PayPalError:
-        return JSONResponse({"ok": False, "again": True}, 503)   # PayPal sends it again for three days
-    return {"ok": True}
+        return again
+    return again if shop.behind() else {"ok": True}   # what a restart would forget, PayPal tells us once more
 
 
 # ---- maker side ----

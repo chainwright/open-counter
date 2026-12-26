@@ -5,8 +5,11 @@ says no to a card, takes days to clear a payment, and sends its messages late, t
 agents and Lena press things at random. Two rules hold at every step: nobody sees a crash, and nobody is told "nothing was
 charged" when it was. When all is quiet, every order's money, status, shelf and count must match PayPal's.
 
-python -m tests.money_walk <first number> <how many> [steps]"""
+python -m tests.money_walk <first number> <how many> [steps] [disk|restarts]    disk: it is full for spells; restarts: and the
+server is killed now and then"""
+import errno
 import json
+import pathlib
 import random
 import re
 import sys
@@ -207,7 +210,16 @@ class Wrong(AssertionError):
 
 
 class Walk:
-    def __init__(self, seed, tmp, patch):
+    def __init__(self, seed, tmp, patch, disk=False):
+        self.disk, self.full, self.restarts = bool(disk), False, disk == "restarts"
+        real_write = pathlib.Path.write_text
+
+        def write_text(p, *a, **k):
+            if self.full and str(p).startswith(str(tmp)):
+                open(p, "w").close()                                # what a full disk does: the file is emptied, then the write fails
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_write(p, *a, **k)
+        patch(pathlib.Path, "write_text", write_text)
         self.r, self.said, self.log = random.Random(seed), {}, []
         r = self.r
         self.clock = Clock(datetime(2027, 1, 4 + r.randrange(20), r.randrange(24), tzinfo=timezone.utc).timestamp())
@@ -397,6 +409,11 @@ class Walk:
     def run(self, steps):
         names, w = zip(*self.PRESSES)
         for _ in range(steps):
+            if self.disk and self.r.random() < .15:                # spells: the disk is full for many presses in a row
+                self.full = not self.full
+            if self.restarts and self.r.random() < .03:            # killed while full: what was only in memory is gone
+                self.log.append(f"restart, unwritten: {[k.rsplit('/')[-1] for k in shop._held]}")
+                shop._held.clear()
             getattr(self, self.r.choices(names, w)[0])()
             for o in shop.orders()[-3:]:
                 if not o.get("invoice_id"):
@@ -406,7 +423,7 @@ class Walk:
 
     def quiet(self):
         """The network is fine again, every payment is decided, every message gets through, Lena opens her page."""
-        self.pp.storm = 0
+        self.pp.storm, self.full = 0, False
         for _ in range(4):
             while self.on_paypal(lambda o: o["cap"] and o["cap"]["status"] == "PENDING"):
                 self.clears()
@@ -465,7 +482,7 @@ class Walk:
             raise Wrong("the days and the orders list count differently")
 
 
-def walk(seed, steps=60):
+def walk(seed, steps=60, disk=False):
     """One walk on its own disk. Returns what went wrong, or ''."""
     import os
     import tempfile
@@ -479,12 +496,12 @@ def walk(seed, steps=60):
     with tempfile.TemporaryDirectory() as d:
         w = None
         try:
-            w = Walk(seed, Path(d), patch)
+            w = Walk(seed, Path(d), patch, disk)
             w.run(steps)
             return "", w.log
         except Wrong as e:
             return str(e), w.log
-        except (httpx.HTTPError, paypal.PayPalError, KeyError, TypeError, ValueError, AttributeError, IndexError) as e:   # out of our own code
+        except (httpx.HTTPError, paypal.PayPalError, KeyError, TypeError, ValueError, AttributeError, IndexError, OSError) as e:   # out of our own code
             import traceback
             return f"a crash in the shop: {type(e).__name__}", (w.log if w else []) + [traceback.format_exc()]
         finally:
@@ -496,10 +513,11 @@ def walk(seed, steps=60):
 if __name__ == "__main__":
     import logging
     logging.disable(logging.CRITICAL)
-    a, n, steps = (int(x) for x in (sys.argv[1:] + ["60"])[:3])
+    disk = next((x for x in sys.argv if x in ("disk", "restarts")), "")
+    a, n, steps = (int(x) for x in ([x for x in sys.argv[1:] if x.isdigit()] + ["60"])[:3])
     bad = {}
     for s in range(a, a + n):
-        why, log = walk(s, steps)
+        why, log = walk(s, steps, disk)
         if why:
             bad.setdefault(re.sub(r"OC-\w+|[\d.]+|\[.*\]", "·", why)[:120], []).append((s, why, log))
     for k, v in sorted(bad.items(), key=lambda x: -len(x[1])):
