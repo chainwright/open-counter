@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextvars
 import json
+import logging
 import os
 import re
 import threading
@@ -367,6 +368,39 @@ def _call_tool(name: str, args: dict, asked: str = "", typed: str = "") -> dict:
                                       channel="demo-shopper", items=args.get("items") or None,
                                       customer=args.get("customer"))
     return {"error": f"unknown tool {name}"}
+
+
+SLIPPED = "that check didn't go through"
+
+
+def _run_tool(tc, asked: str, typed: str) -> tuple[dict, dict, str]:
+    """One call the model asked for: its arguments, the tool's answer, the line for the step list. The model writes the
+    arguments, so any of them can be wrong ("two" for 2, a name where a form belongs, half a JSON). One wrong call is
+    an answer the model can correct in the next step; it never ends the shopper's turn or loses the calls next to it."""
+    name, args = tc.function.name, {}
+    had = len(shop.orders()) if name in ("start_checkout", "start_commission_checkout") else None
+    try:
+        got = json.loads(tc.function.arguments or "{}")
+        if not isinstance(got, dict):
+            raise ValueError("the arguments are not an object")
+        args = got
+        out = _call_tool(name, args, asked, typed)
+    except Exception as e:
+        # the kind of error only: the arguments may hold somebody's address
+        logging.getLogger(__name__).warning("tool %s slipped: %s", name, type(e).__name__)
+        if had is not None and len(shop.orders()) > had:
+            # it broke after the order was written: a PayPal invoice may be in the buyer's mail. Never a second one.
+            return args, {"ok": False, "reason": "Something broke while the order was being made. Don't call this again. "
+                          "Say that the order didn't finish on our side, that nothing is charged unless they approve it in "
+                          "PayPal, and that Lena can see it."}, "the order didn't finish on our side"
+        return args, {"ok": False, "error": "This call failed, so it found nothing out and there is nothing to pay. "
+                      "Check every argument against the tool's schema and call it once more. Until it works, don't say "
+                      "it was done, and don't tell the person about this note."}, SLIPPED
+    try:
+        return args, out, _summary(name, out)
+    except Exception as e:   # the tool did its work (an order may exist): only the line about it is missing
+        logging.getLogger(__name__).warning("no summary for %s: %s", name, type(e).__name__)
+        return args, out, "done" if out.get("ok") else SLIPPED
 
 
 def _summary(name: str, out: dict) -> str:
@@ -1876,14 +1910,10 @@ def run(messages: list[dict], visitor: str = "", who=(), chat_orders=()) -> dict
         convo.append({"role": "assistant", "content": msg.content or "",
                       "tool_calls": [tc.model_dump() for tc in msg.tool_calls]})
         for tc in msg.tool_calls:
-            try:
-                args = json.loads(tc.function.arguments or "{}")
-            except json.JSONDecodeError:
-                args = {}
             t0 = time.time()
-            out = _call_tool(tc.function.name, args, asked, typed)
+            args, out, said = _run_tool(tc, asked, typed)
             steps.append({"tool": tc.function.name, "label": LABELS.get(tc.function.name, tc.function.name),
-                          "args": args, "result": _summary(tc.function.name, out), "ms": int((time.time() - t0) * 1000)})
+                          "args": args, "result": said, "ms": int((time.time() - t0) * 1000)})
             if tc.function.name in ("start_checkout", "start_commission_checkout") and out.get("ok"):
                 if tc.function.name == "start_checkout":
                     # a changed cart: the earlier stock order from this chat is replaced, so only one button can pay
