@@ -17,7 +17,7 @@ from openai import OpenAI
 
 from . import counter, shop
 
-MODEL = os.environ.get("SHOPPER_MODEL", "nvidia/nemotron-3-super-120b-a12b")
+MODEL = os.environ.get("SHOPPER_MODEL", "nvidia/Nemotron-3.5-Super-VL")
 PRICE_IN, PRICE_OUT = 0.30, 0.90  # USD per 1M tokens, Token Factory catalog
 DAILY_CAP_USD = float(os.environ.get("SHOPPER_DAILY_CAP_USD") or "1.00")
 # Under the shop's daily cap, each browser and each network gets its own share, so one burst (or one bot) can't use

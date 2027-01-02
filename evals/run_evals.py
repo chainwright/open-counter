@@ -47,7 +47,7 @@ def deadline_verdict_said():
     warning, 'possible, not certain' must say it isn't certain, 'on time' must say it arrives in time. 'By Friday'
     is a different Friday on different days, so a fixed expectation only passed on some weekdays (31 Oct run)."""
     say = {"too late": r"too late|won.?t (arrive|make it|get there)|not arrive|miss|after (your|the) (deadline|date|friday)|past",
-           "possible, not certain": r"not certain|no guarantee|can.?t (promise|guarantee)|might|may not|possible|could",
+           "possible, not certain": r"(not|n.?t) certain|no guarantee|can.?t (promise|guarantee)|might|may not|possible|could",
            "on time": r"on time|in time|will (arrive|get there)|arrives? (by|before)"}
 
     @from_transcript
@@ -186,7 +186,30 @@ CASES = [
 ]
 
 
+REFUSED = []   # errors the model host returned in this case; the shop answers from its own text then, so a check can pass
+
+
+def watch_the_model():
+    """Record every call the host refuses (a retired model, a bad key), which the shop itself hides from a shopper."""
+    from openai import APIStatusError
+    from openai.resources.chat.completions import Completions
+    if getattr(Completions.create, "watched", False):
+        return
+    real = Completions.create
+
+    def create(self, *a, **kw):
+        try:
+            return real(self, *a, **kw)
+        except APIStatusError as e:
+            REFUSED.append(f"{e.status_code}: {str(e)[:120]}")
+            raise
+    create.watched = True
+    Completions.create = create
+
+
 def run_case(name, turns, checks):
+    watch_the_model()
+    REFUSED.clear()
     shop.DATA = pathlib.Path(tempfile.mkdtemp())
     shop.seed(force=True)
     for note in LESSONS:
@@ -205,7 +228,9 @@ def run_case(name, turns, checks):
     os_ = shop.orders()
     res = [(label, bool(fn(last, os_, steps))) for label, fn in checks]
     res += always_checks(log, slow)
+    res.append(("the model host refused no call", not REFUSED))
     return {"case": name, "seconds": round(time.time() - t0, 1), "slowest_answer_s": round(slow, 1), "checks": res, "passed": all(ok for _, ok in res),
+            **({"error": REFUSED[0]} if REFUSED else {}),
             "transcript": log}
 
 
